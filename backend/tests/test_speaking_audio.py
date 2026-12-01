@@ -315,7 +315,7 @@ def test_conversation_stream_sends_text_then_audio(client, monkeypatch):
         yield "reply", "Que faites-vous le week-end ?"
 
     monkeypatch.setattr("routers.tcf_speaking_routes.stream_tcf_speaking_reply", fake_stream)
-    monkeypatch.setattr("routers.tcf_speaking_routes.speaking_reply_audio", lambda text, sid: "/audio/r.mp3")
+    monkeypatch.setattr("routers.tcf_speaking_routes.speaking_reply_audio", lambda text, sid, *a: "/audio/r.mp3")
     r = client.post("/tcf/conversation/stream", json={
         "message": "J'aime lire.", "history": [{"role": "assistant", "content": "Bonjour"}],
         "task_type": "basic_interaction", "session_topic": "Loisirs", "examiner_name": "Thomas Rousseau",
