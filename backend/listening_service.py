@@ -786,7 +786,7 @@ class _History:
             served = self.sessions.pop(session_id, set())
             served.add(fingerprint)
             self.sessions[session_id] = served
-            while len(self.sessions) > 2000:
+            while len(self.sessions) > 500:
                 self.sessions.popitem(last=False)
 
 

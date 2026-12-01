@@ -329,7 +329,7 @@ class SessionServed:
 _served = SessionServed()
 
 # Exam questions stay stable per (session, question number) so a resumed exam shows the same items.
-_EXAM_CACHE_MAX = 5000
+_EXAM_CACHE_MAX = 500
 _exam_cache: "OrderedDict[str, TcfExamQuestion]" = OrderedDict()
 _exam_cache_lock = threading.Lock()
 

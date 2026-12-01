@@ -111,6 +111,9 @@ class LongBusy(RuntimeError):
 
 def submit_long(work: Callable[[], None]) -> None:
     global _long_waiting
+    import memory_guard
+    if memory_guard.should_refuse():
+        raise LongBusy("The server is busy right now. Please try again in a moment.")
     with _long_lock:
         if _long_waiting >= _MAX_LONG_WAITING:
             raise LongBusy("Long audio queue is full.")

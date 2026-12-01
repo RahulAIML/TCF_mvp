@@ -76,12 +76,15 @@ def _gen_config(**kwargs: Any) -> "types.GenerateContentConfig":
 
 # At most this many model calls run at once. A burst (several students, or one page asking for many things)
 # waits its turn instead of everything running together, timing out and being retried on top of itself.
-_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "3"))))
+_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "2"))))
 _LLM_QUEUE_WAIT_SECONDS = float(os.getenv("LLM_QUEUE_WAIT_SECONDS", "90"))
 
 
 class _LlmSlot:
     def __enter__(self) -> None:
+        import memory_guard
+        if memory_guard.should_refuse():
+            raise RuntimeError("The AI service is busy right now. Please try again in a moment.")
         if not _LLM_SLOTS.acquire(timeout=_LLM_QUEUE_WAIT_SECONDS):
             raise RuntimeError("The AI service is busy right now. Please try again in a moment.")
 
@@ -608,9 +611,20 @@ _writing_task_pool = DurablePool(
 )
 
 
+_WRITING_SESSIONS_MAX = 300
+
+
 def _writing_session_served(session_id: str | None) -> deque[str]:
     with _writing_lock:
-        return _writing_served_by_session.setdefault(session_id or "__anon__", deque(maxlen=200))
+        key = session_id or "__anon__"
+        served = _writing_served_by_session.get(key)
+        if served is None:
+            served = _writing_served_by_session[key] = deque(maxlen=200)
+        else:
+            _writing_served_by_session[key] = _writing_served_by_session.pop(key)  # most recently used last
+        while len(_writing_served_by_session) > _WRITING_SESSIONS_MAX:
+            _writing_served_by_session.pop(next(iter(_writing_served_by_session)))
+        return served
 
 
 def _remember_writing(learner: str, tasks: dict[str, str]) -> None:

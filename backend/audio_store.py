@@ -151,6 +151,43 @@ def load(url_or_name: str) -> tuple[bytes, str] | None:
     return data, mime
 
 
+def ensure_local(url_or_name: str) -> tuple[str, str] | None:
+    """Path and mime of the recording on disk. If the disk copy is gone it is restored from the database first.
+
+    The caller streams the file, so a long recording is never held in memory for the whole response.
+    Returns None when there is no such recording or it cannot be put on disk.
+    """
+    name = safe_name(url_or_name)
+    if name is None:
+        return None
+    path = _path(name)
+    if os.path.isfile(path) and os.path.getsize(path) > 0:
+        return path, _mime_for(name)
+    ensure_schema()
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            text("SELECT content, mime FROM stored_audio WHERE name = :name"),
+            {"name": name},
+        ).first()
+    finally:
+        db.close()
+    if row is None or not row[0]:
+        return None
+    mime = row[1] or _mime_for(name)
+    part = f"{path}.part"
+    try:
+        with open(part, "wb") as handle:
+            handle.write(bytes(row[0]))
+        os.replace(part, path)
+    except OSError as error:
+        logger.warning("Could not restore %s to disk: %s", name, error)
+        return None
+    finally:
+        row = None
+    return path, mime
+
+
 def find_by_script(script_key: str) -> str | None:
     script_key = stored_script_key(script_key)
     if not script_key:

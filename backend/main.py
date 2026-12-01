@@ -7,8 +7,10 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import HTTPException
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 
+import diagnostics
+import memory_guard
 import pregen_pool
 from database import init_db
 from routers.auth_routes import router as auth_router
@@ -27,6 +29,7 @@ from learner import LearnerMiddleware
 from routers.mcp_routes import McpOpenCorsMiddleware, router as mcp_router
 
 load_dotenv()
+memory_guard.tune_allocator()
 
 app = FastAPI(title="TCF Canada API", version="0.1.0")
 
@@ -49,13 +52,17 @@ def serve_audio(file_name: str, request: Request, download: int = 0) -> Response
     if not audio_store.available(clean):
       raise missing
     return Response(status_code=200, media_type=audio_store._mime_for(clean), headers={"Cache-Control": "no-store"})
+  headers = {"Cache-Control": "public, max-age=86400"}
+  if download:
+    headers["Content-Disposition"] = f'attachment; filename="{clean}"'
+  local = audio_store.ensure_local(clean)
+  if local is not None:
+    # Streamed from disk in small blocks (and seekable): a 20 MB recording costs almost no memory.
+    return FileResponse(local[0], media_type=local[1], headers=headers)
   loaded = audio_store.load(clean)
   if loaded is None:
     raise missing
   data, mime = loaded
-  headers = {"Cache-Control": "public, max-age=86400"}
-  if download:
-    headers["Content-Disposition"] = f'attachment; filename="{clean}"'
   return Response(content=data, media_type=mime, headers=headers)
 
 configured_origins = [
@@ -181,6 +188,9 @@ async def on_startup() -> None:
   # Do not generate questions on the startup thread. A burst of model and ffmpeg work at boot
   # has been restarting the instance (instant 502s from the proxy).
   threading.Thread(target=_warm_in_background, name="pregen-warm", daemon=True).start()
+  diagnostics.log_startup(_deploy_commit())
+  diagnostics.start_memory_logger()
+  memory_guard.start_watchdog()
   # Stored questions made before the quality guards existed are marked used so nobody is served them.
   import pool_retire
   pool_retire.run_in_background()
@@ -202,13 +212,16 @@ async def root() -> dict[str, str]:
 
 
 @app.get("/api/version")
-async def version() -> dict[str, str]:
-  """No database and no provider. This must answer even when generation threads are all busy."""
-  return {"service": "tcf-backend", "commit": _deploy_commit()}
+async def version() -> dict:
+  """No database and no provider. This must answer even when generation threads are all busy.
+
+  uptime_seconds going back to a small number means the server restarted.
+  """
+  return {"service": "tcf-backend", "commit": _deploy_commit(), **diagnostics.snapshot()}
 
 
 @app.get("/api/health")
 @app.get("/healthz")
-async def health() -> dict[str, str]:
+async def health() -> dict:
   """Liveness only. A provider call here can stall the only worker, so this handler never makes one."""
-  return {"status": "ok", "service": "tcf-backend", "commit": _deploy_commit()}
+  return {"status": "ok", "service": "tcf-backend", "commit": _deploy_commit(), **diagnostics.snapshot()}

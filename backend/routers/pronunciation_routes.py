@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from audio_mime import base_mime, extension_for
+import memory_guard
 from auth import get_optional_user
 from database import SessionLocal, get_db
 from elevenlabs_service import elevenlabs_service
@@ -174,9 +175,16 @@ async def evaluate_pronunciation_stream(
 
 # ── Pronunciation guide audio (cached, pre-warmed for served vocabulary) ───────
 
-_GUIDE_CACHE_MAX = 400
+_GUIDE_CACHE_MAX = 150
 _guide_cache: "OrderedDict[Tuple[str, str], Tuple[bytes, str]]" = OrderedDict()
 _guide_lock = threading.Lock()
+
+
+def _clear_guide_cache() -> None:
+    _guide_cache.clear()
+
+
+memory_guard.on_pressure(_clear_guide_cache)
 _guide_warmer = ThreadPoolExecutor(max_workers=2, thread_name_prefix="guide-warm")
 
 

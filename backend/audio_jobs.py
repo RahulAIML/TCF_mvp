@@ -14,6 +14,7 @@ import uuid
 from typing import Any, Callable
 
 import limits
+import memory_guard
 
 logger = logging.getLogger("tcf.audio_jobs")
 
@@ -62,6 +63,7 @@ def submit(work: Callable[[], dict[str, Any]]) -> str:
             job["error"] = f"{type(error).__name__}: {error}"
         finally:
             job["event"].set()
+            memory_guard.release()
 
     try:
         limits.submit(run)

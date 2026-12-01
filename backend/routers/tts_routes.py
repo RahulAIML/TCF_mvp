@@ -9,6 +9,7 @@ from database import SessionLocal, get_db
 from guest import is_guest
 from models import TtsAudioHistory, User
 from schemas import TtsGenerateRequest, TtsHistoryItem, TtsVoice
+import memory_guard
 import tts_jobs
 from tts_service import (
     MAX_LONG_TEXT_LENGTH, generate_tts_audio, get_voice, list_active_voices, list_languages,
@@ -85,6 +86,8 @@ def post_generate_tts(
         except Exception as exc:
             logger.error("TTS job %s failed: %s", job_id, exc)
             tts_jobs.update(job_id, status="error", error="The audio could not be generated. Please try again.")
+        finally:
+            memory_guard.release()
 
     import limits
     try:

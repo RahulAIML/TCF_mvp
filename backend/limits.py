@@ -28,6 +28,9 @@ class Busy(RuntimeError):
 def submit(work):
     """Queue work on the heavy pool. Raises Busy when too many jobs are already waiting."""
     global _waiting
+    import memory_guard
+    if memory_guard.should_refuse():
+        raise Busy("The server is busy right now. Please try again in a moment.")
     with _waiting_lock:
         if _waiting >= MAX_HEAVY_WAITING:
             raise Busy(f"Heavy work queue is full ({_waiting} waiting).")
