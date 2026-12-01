@@ -150,3 +150,71 @@ def test_explain_and_translate_stream(client, monkeypatch):
     events = _events(client.post("/translate/stream", json={"text": "Hello", "direction": "en-fr"}))
     assert events[-1] == "[DONE]"
     assert "to natural French" in seen[-1]
+
+
+# ---------------------------- autosave of a brand-new session ----------------------------
+
+def _progress(session_id, task, **extra):
+    body = {"session_id": session_id, "mode": "exam", "task_type": task, "steps": {"draft": f"texte {task}"}}
+    body.update(extra)
+    return body
+
+
+def test_three_parallel_saves_for_a_new_session_all_succeed(client, signup):
+    import time as _time
+    headers = signup(client, f"writer{_time.time_ns()}@test.com")
+    gate = threading.Barrier(3)
+    statuses = {}
+
+    def save(task):
+        gate.wait()
+        statuses[task] = client.post("/tcf/writing/save-progress", json=_progress("par-new-1", task), headers=headers).status_code
+
+    threads = [threading.Thread(target=save, args=(task,)) for task in ("task1", "task2", "task3")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert statuses == {"task1": 200, "task2": 200, "task3": 200}
+
+    from database import SessionLocal
+    from models import TcfWritingSession
+    db = SessionLocal()
+    try:
+        rows = db.query(TcfWritingSession).filter(TcfWritingSession.session_id == "par-new-1").all()
+        assert len(rows) == 1
+        assert all(json.loads(getattr(rows[0], f"{t}_steps"))["draft"] == f"texte {t}" for t in ("task1", "task2", "task3"))
+    finally:
+        db.close()
+
+
+def test_a_save_for_a_session_that_already_exists_updates_it(client, signup):
+    import time as _time
+    headers = signup(client, f"writer{_time.time_ns()}@test.com")
+    for text in ("one", "two"):
+        r = client.post("/tcf/writing/save-progress", json=_progress("upd-1", "task1", steps={"draft": text}), headers=headers)
+        assert r.status_code == 200
+    from database import SessionLocal
+    from models import TcfWritingSession
+    db = SessionLocal()
+    try:
+        row = db.query(TcfWritingSession).filter(TcfWritingSession.session_id == "upd-1").one()
+        assert json.loads(row.task1_steps)["draft"] == "two"
+    finally:
+        db.close()
+
+
+def test_a_session_id_owned_by_someone_else_is_refused_not_overwritten(client, signup):
+    import time as _time
+    first = signup(client, f"owner{_time.time_ns()}@test.com")
+    second = signup(client, f"other{_time.time_ns()}@test.com")
+    assert client.post("/tcf/writing/save-progress", json=_progress("owned-1", "task1"), headers=first).status_code == 200
+    r = client.post("/tcf/writing/save-progress", json=_progress("owned-1", "task1", steps={"draft": "hijack"}), headers=second)
+    assert r.status_code == 409
+    from database import SessionLocal
+    from models import TcfWritingSession
+    db = SessionLocal()
+    try:
+        assert json.loads(db.query(TcfWritingSession).filter(TcfWritingSession.session_id == "owned-1").one().task1_steps)["draft"] == "texte task1"
+    finally:
+        db.close()

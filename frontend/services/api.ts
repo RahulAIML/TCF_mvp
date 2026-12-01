@@ -46,6 +46,7 @@ import type { McpCreatedToken, McpInfo, McpTokenRecord } from "@/types/mcp";
 import { getAuthToken } from "@/lib/auth";
 import { getLearnerId } from "@/lib/learner-id";
 import { emitAuthFailure } from "@/lib/auth-events";
+import { parseLoginResponse } from "@/lib/login-response";
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -153,7 +154,7 @@ export async function loginUser(payload: LoginRequest): Promise<AuthResponse> {
     body: JSON.stringify(payload),
     cache: "no-store"
   });
-  return parseResponse<AuthResponse>(res);
+  return parseLoginResponse<AuthResponse>(res, parseResponse);
 }
 
 export async function generateTcfListeningQuestion(
@@ -460,6 +461,18 @@ export async function deleteTtsHistoryItem(id: number): Promise<void> {
   if (!res.ok && res.status !== 204) {
     throw new Error(`Delete failed: ${res.status}`);
   }
+}
+
+/** Remember a vocabulary word as learned on the server (signed-in users only; guests keep it for the session). */
+export async function markVocabularyLearned(word: string, isLearned = true): Promise<void> {
+  if (!getAuthToken()) return;
+  const res = await apiFetch(`${API_BASE_URL}/api/pronunciation/vocabulary/progress`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ word, is_learned: isLearned }),
+    cache: "no-store"
+  });
+  if (!res.ok && res.status !== 404) throw new Error(await friendlyErrorMessage(res));
 }
 
 export async function startTtsJob(

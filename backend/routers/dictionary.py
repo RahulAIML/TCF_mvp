@@ -73,7 +73,7 @@ def post_explain_text_stream(
 
 @router.post("/translate")
 def post_translate(
-  text: str = Body(..., embed=True),
+  text: str = Body(..., embed=True, min_length=1, max_length=8000),
   _user: User = Depends(get_optional_user)
 ) -> dict:
   try:

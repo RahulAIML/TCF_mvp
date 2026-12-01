@@ -42,7 +42,8 @@ def test_login_route_refuses_guest_email_even_if_validation_allows_it(client, mo
 
 def test_signup_with_guest_email_is_refused(client):
   r = client.post("/signup", json={"email": "Demo@TCF.local", "password": "password123"})
-  assert r.status_code == 400
+  # Refused either way: the .local domain is not a real address (422), and the route also blocks it by name (400).
+  assert r.status_code in (400, 422)
 
 
 def test_old_hardcoded_guest_password_no_longer_verifies(client):

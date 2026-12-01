@@ -41,6 +41,10 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID")
+# The examiner's voice follows the examiner's name. FEMALE falls back to the long-standing single voice.
+# MALE has no safe fallback: that single voice is female, so without a male id the Gemini male voice is used.
+ELEVENLABS_VOICE_ID_MALE = os.getenv("ELEVENLABS_VOICE_ID_MALE")
+ELEVENLABS_VOICE_ID_FEMALE = os.getenv("ELEVENLABS_VOICE_ID_FEMALE")
 GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
 ELEVENLABS_OUTPUT_FORMAT = os.getenv("ELEVENLABS_OUTPUT_FORMAT", "mp3_22050_32")
 ELEVENLABS_OPTIMIZE_LATENCY = int(os.getenv("ELEVENLABS_OPTIMIZE_LATENCY", "4"))
@@ -311,17 +315,29 @@ def _ensure_elevenlabs_config() -> None:
         raise RuntimeError("Missing ELEVENLABS_VOICE_ID for ElevenLabs TTS.")
 
 
-def _generate_tts_audio(script: str, question_number: int, session_id: str | None) -> str:
-    """Single-voice audio (speaking examiner replies). ElevenLabs within the shared cap, Gemini as fallback."""
+def examiner_voice(gender: str) -> tuple[str | None, str]:
+    """(ElevenLabs voice id or None, Gemini fallback voice) for an examiner of this gender."""
+    if gender == "male":
+        return ELEVENLABS_VOICE_ID_MALE or None, "fr-FR-male-1"
+    return ELEVENLABS_VOICE_ID_FEMALE or ELEVENLABS_VOICE_ID or None, "fr-FR-female-1"
+
+
+def _generate_tts_audio(script: str, question_number: int, session_id: str | None,
+                        examiner_gender: str = "female") -> str:
+    """Single-voice audio (speaking examiner replies). ElevenLabs within the shared cap, Gemini as fallback.
+
+    The voice matches the examiner's gender: a male name never speaks with a female voice.
+    """
     import tts_service
 
     os.makedirs(AUDIO_STORAGE_PATH, exist_ok=True)
     data: bytes
     ext = "mp3"
-    if ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID:
+    voice_id, gemini_voice = examiner_voice(examiner_gender)
+    if ELEVENLABS_API_KEY and voice_id:
         try:
             response = tts_service.elevenlabs_post(
-                f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}",
+                f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
                 {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"},
                 {
                     "text": script,
@@ -334,10 +350,10 @@ def _generate_tts_audio(script: str, question_number: int, session_id: str | Non
             data = tts_service.polish_mp3(response.content)
         except Exception as error:
             logger.warning("ElevenLabs TTS failed: %s. Falling back to Gemini TTS.", error)
-            result = tts_service.synthesize_gemini(script, "fr-FR-female-1")
+            result = tts_service.synthesize_gemini(script, gemini_voice)
             data, ext = result["data"], result["extension"]
     else:
-        result = tts_service.synthesize_gemini(script, "fr-FR-female-1")
+        result = tts_service.synthesize_gemini(script, gemini_voice)
         data, ext = result["data"], result["extension"]
 
     import audio_store
@@ -1369,9 +1385,9 @@ def _trim_speaking_reply(reply_text: str) -> str:
     return reply_text
 
 
-def speaking_reply_audio(reply_text: str, session_id: str | None) -> str | None:
+def speaking_reply_audio(reply_text: str, session_id: str | None, examiner_name: str | None = None) -> str | None:
     try:
-        return _generate_tts_audio(reply_text, 0, session_id)
+        return _generate_tts_audio(reply_text, 0, session_id, topic_bank.examiner_gender(examiner_name))
     except Exception as error:
         logging.getLogger(__name__).warning("Speaking reply TTS failed: %s", error)
         return None
@@ -1406,7 +1422,7 @@ def generate_tcf_speaking_reply(
         reply_text = random.choice(GENERIC_ROLE_GREETINGS)
     return {
         "reply": reply_text,
-        "audio_url": speaking_reply_audio(reply_text, session_id),
+        "audio_url": speaking_reply_audio(reply_text, session_id, name),
         **_session_meta(task_type, chosen_topic, name, role),
     }
 
@@ -1514,7 +1530,7 @@ claire et naturelle qui lance le sujet. Pas de crochets ni de placeholders. JSON
         if len(topic) < 15 or len(opening) < 15 or "[" in opening:
             raise RuntimeError("Speaking opening generation returned unusable content.")
 
-    audio_url = speaking_reply_audio(opening, None)
+    audio_url = speaking_reply_audio(opening, None, name)
     if not audio_url:
         raise RuntimeError("Speaking opening audio could not be generated.")
     return {"reply": opening, "audio_url": audio_url, **_session_meta(task_type, topic, name, role)}

@@ -75,12 +75,12 @@ _ENGLISH_HINTS = re.compile(
 
 class ChatTurn(BaseModel):
     role: Literal["user", "assistant"]
-    content: str
+    content: str = Field(max_length=8000)
 
 
 class AIChatRequest(BaseModel):
-    message: str
-    history: List[ChatTurn] = Field(default_factory=list)
+    message: str = Field(max_length=8000)
+    history: List[ChatTurn] = Field(default_factory=list, max_length=60)
 
 
 class AIChatResponse(BaseModel):

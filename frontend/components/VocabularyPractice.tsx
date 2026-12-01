@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import PronunciationTrainer from "@/components/PronunciationTrainer";
 import { generateVocabularySet, getLearnerId } from "@/services/speakingApi";
+import { markVocabularyLearned } from "@/services/api";
 import type { VocabularyItem } from "@/types/tcf-speaking";
 
 interface VocabularyPracticeProps {
@@ -105,7 +106,12 @@ const VocabularyPractice = ({ level = "A2", topic, language = "fr", count = 5 }:
     }
   }, [isPlayingAudio, language]);
 
-  const markLearned = (word: string) => setLearned((prev) => new Set(prev).add(word));
+  const markLearned = (word: string) => {
+    if (learned.has(word)) return;
+    setLearned((prev) => new Set(prev).add(word));
+    // Progress survives a reload and shows on other devices: store it on the server (best effort).
+    void markVocabularyLearned(word, true).catch(() => undefined);
+  };
 
   if (step === "error") {
     return (

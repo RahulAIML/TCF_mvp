@@ -584,3 +584,61 @@ def test_question_route_serves_pool_item(client, monkeypatch):
     r = client.post("/tcf/generate-listening-question",
                     json={"question_number": 12, "defer_audio": True, "target_level": "b1", "session_id": "abc"})
     assert r.status_code == 200 and r.json()["question_id"] == "pooled"
+
+
+# ---------------------------- hard deadline on question generation ----------------------------
+
+def test_a_hung_generation_is_replaced_by_a_bank_question_within_the_deadline(client, monkeypatch):
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def hang(level, question_number=None, with_audio=True):
+        release.wait(10)
+        raise RuntimeError("provider hung")
+
+    monkeypatch.setattr(ls, "build_question", hang)
+    monkeypatch.setattr(ls, "QUESTION_DEADLINE_SECONDS", 0.3)
+    monkeypatch.setattr(ls.POOL, "take", lambda level: None)
+    started = time.monotonic()
+    response = client.post("/tcf/generate-listening-question", json={"question_number": 37, "session_id": "deadline-1"})
+    elapsed = time.monotonic() - started
+    release.set()
+    assert response.status_code == 200, response.text
+    assert elapsed < 3
+    body = response.json()
+    assert body["level"] == "C2" and body["question"] and len(body["options"]) == 4
+
+
+def test_a_late_result_is_banked_for_the_next_learner(monkeypatch):
+    import threading
+    import time
+
+    gate = threading.Event()
+    banked = []
+
+    def slow(level, question_number=None, with_audio=True):
+        gate.wait(5)
+        return ls._offline_listening(level, question_number or 1)
+
+    monkeypatch.setattr(ls, "build_question", slow)
+    monkeypatch.setattr(ls, "_bank_late_result", lambda level, item: banked.append((level, item)))
+    ok, value = ls._within_deadline(
+        lambda: ls._generate_fresh("B1", 20, True, "learner-x", "s-late"), 0.1,
+        on_late=lambda item: ls._bank_late_result("B1", item),
+    )
+    assert ok is False and value is None
+    gate.set()
+    for _ in range(50):
+        if banked:
+            break
+        time.sleep(0.05)
+    assert banked and banked[0][0] == "B1"
+
+
+def test_a_fast_generation_is_returned_normally(monkeypatch):
+    monkeypatch.setattr(ls, "build_question", lambda level, question_number=None, with_audio=True: ls._offline_listening(level, 5))
+    monkeypatch.setattr(ls.POOL, "take", lambda level: None)
+    item = ls.get_question(5, "fast-1", True, None)
+    assert item.question and item.level in ls.LEVELS

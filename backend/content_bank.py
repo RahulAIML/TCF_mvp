@@ -417,8 +417,11 @@ class DurablePool:
         simhash_of: Callable[[Any], str | None] | None = None,
         dump: Callable[[Any], Any] | None = None,
         load: Callable[[Any], Any] | None = None,
+        lazy_targets: dict[str, int] | None = None,
     ) -> None:
         import pregen_pool
+        # Keys that are topped up in the background after every serve, even while scheduled warm-up is off.
+        self.lazy_targets = {str(key): max(0, int(value)) for key, value in (lazy_targets or {}).items()}
         self.name = name
         self._producer = producer
         self._target = max(0, target)
@@ -439,10 +442,26 @@ class DurablePool:
             return None
         return self._load(claimed["payload"])
 
-    def fill(self, key: Any) -> None:
+    def refill_soon(self, key: Any) -> None:
+        """After a serve, start ONE background job when this key is below its lazy target.
+
+        Works while scheduled warm-up is off (nothing is generated at boot or for levels nobody uses): the pool is
+        replaced one item per item taken, on the same single worker as every other background job. Never raises.
+        """
+        key_s = str(key)
+        target = self.lazy_targets.get(key_s, 0)
+        if target <= 0:
+            return
+        try:
+            self.fill(key, target=target, limit=1, force=True)
+        except Exception as error:  # noqa: BLE001 - a refill problem must never fail the learner's request
+            logger.info("Durable pool %s[%s] refill skipped: %s", self.name, key_s, error)
+
+    def fill(self, key: Any, target: int | None = None, limit: int | None = None, force: bool = False) -> None:
         import os
         import pregen_pool
-        if not pregen_pool._ENABLED or self._target == 0:
+        goal = self._target if target is None else target
+        if (not pregen_pool._ENABLED and not force) or goal == 0:
             return
         key_s = str(key)
         with self._lock:
@@ -450,7 +469,9 @@ class DurablePool:
             in_flight = self._in_flight.get(key_s, 0)
             if self._failures.get(key_s, 0) >= 3:
                 return
-            missing = self._target - ready - in_flight
+            missing = goal - ready - in_flight
+            if limit is not None:
+                missing = min(missing, max(0, limit - in_flight))
             if missing <= 0:
                 return
             self._in_flight[key_s] = in_flight + missing

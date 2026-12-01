@@ -53,7 +53,7 @@ def test_role_play_opening_returns_card_role_and_in_character_line(monkeypatch):
         "role": "réceptionniste du centre d'escalade Vertical",
         "opening": "Bonjour, bienvenue au centre d'escalade Vertical ! Qu'est-ce que je peux faire pour vous ?",
     })
-    monkeypatch.setattr(ai, "speaking_reply_audio", lambda text, sid: "/audio/x.mp3")
+    monkeypatch.setattr(ai, "speaking_reply_audio", lambda text, sid, *a: "/audio/x.mp3")
     out = ai.generate_tcf_speaking_opening("role_play", [])
     assert out["scenario_card"] == card and out["session_topic"] == card
     assert out["examiner_role"] == "réceptionniste du centre d'escalade Vertical"
@@ -66,7 +66,7 @@ def test_role_play_opening_that_narrates_is_regenerated_not_served(monkeypatch):
         "role": "vendeur",
         "opening": "Bonjour, je m'appelle Thomas. Vous venez louer un vélo, posez-moi vos questions.",
     })
-    monkeypatch.setattr(ai, "speaking_reply_audio", lambda text, sid: "/audio/x.mp3")
+    monkeypatch.setattr(ai, "speaking_reply_audio", lambda text, sid, *a: "/audio/x.mp3")
     with pytest.raises(RuntimeError):
         ai.generate_tcf_speaking_opening("role_play", [])
 
@@ -102,7 +102,7 @@ def test_curated_and_free_text_cards_keep_their_role():
 def test_fallback_start_with_a_narrating_reply_is_replaced_by_a_greeting(monkeypatch):
     import topic_bank
     monkeypatch.setattr(ai, "_generate_text", lambda prompt, temperature=0.4: "Bonjour, je m'appelle Claire. Vous venez vous inscrire.")
-    monkeypatch.setattr(ai, "speaking_reply_audio", lambda text, sid: None)
+    monkeypatch.setattr(ai, "speaking_reply_audio", lambda text, sid, *a: None)
     out = ai.generate_tcf_speaking_reply("__START__", [], "role_play", session_topic=topic_bank.speaking_topic("role_play"))
     assert out["reply"] in ai.GENERIC_ROLE_GREETINGS
     assert out["scenario_card"] and "examinateur" not in out["scenario_card"].lower() and out["examiner_role"]

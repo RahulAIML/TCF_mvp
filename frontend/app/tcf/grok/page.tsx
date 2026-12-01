@@ -79,7 +79,10 @@ function GuestGrokCard() {
 
 export default function ConnectGrokPage() {
   const { isAuthenticated, isLoading } = useAuth();
-  if (!isLoading && !isAuthenticated) return <GuestGrokCard />;
+  // Decide before rendering the signed-in view: it calls /api/mcp/* on mount, which is a 403 for a visitor
+  // without an account while the session is still being checked.
+  if (isLoading) return null;
+  if (!isAuthenticated) return <GuestGrokCard />;
   return <ConnectGrokForUser />;
 }
 

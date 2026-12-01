@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from audio_mime import base_mime, extension_for
 import memory_guard
 from auth import get_optional_user
+from inflight import Coalescer
 from database import SessionLocal, get_db
 from elevenlabs_service import elevenlabs_service
 from gemini_service import GeminiService, gemini_service, no_speech_pronunciation_result
@@ -265,13 +266,24 @@ def post_pronunciation_prompt_seen(body: PronunciationSeenRequest) -> dict:
 
 # ── VOCABULARY ROUTES ────────────────────────────────────────────────────────
 
+_VOCAB_FLIGHT = Coalescer()
+
+
 @router.post("/vocabulary/generate", response_model=VocabularyGenerationResponse)
 def generate_vocabulary(
     request: VocabularyWordRequest,
     db: Session = Depends(get_db),
     user: User = Depends(get_optional_user),
 ) -> VocabularyGenerationResponse:
-    """Words at the requested level, never repeated within a session (served from a pre-generated pool)."""
+    """Words at the requested level, never repeated within a session (served from a pre-generated pool).
+
+    The same learner asking twice within moments (the page fires it twice) shares one generation and one save.
+    """
+    key = (user.id, request.session_id, request.level, request.language, request.count, (request.topic or "").strip())
+    return _VOCAB_FLIGHT.run(key, lambda: _generate_vocabulary(request, db, user))
+
+
+def _generate_vocabulary(request: VocabularyWordRequest, db: Session, user: User) -> VocabularyGenerationResponse:
     try:
         topic = (request.topic or "").strip()
         if not topic:
@@ -373,8 +385,10 @@ def update_vocabulary_progress(
         if not vocab:
             raise HTTPException(status_code=404, detail="Word not found")
 
-        vocab.practice_count += 1
-        vocab.last_practiced = datetime.utcnow()
+        # Marking a word learned is not a practice attempt: only attempts (scored, or unflagged) count as one.
+        if request.accuracy_score is not None or request.is_learned is None:
+            vocab.practice_count += 1
+            vocab.last_practiced = datetime.utcnow()
         if request.is_learned is not None:
             vocab.is_learned = request.is_learned
         if request.accuracy_score is not None:

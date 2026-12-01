@@ -108,6 +108,7 @@ def post_conversation_stream(
         yield _sse({"type": "audio", "audio_url": opening.get("audio_url")})
       else:
         reply_text = ""
+        examiner = payload.examiner_name
         for kind, value in stream_tcf_speaking_reply(
           message=payload.message,
           history=[item.model_dump() for item in payload.history],
@@ -120,6 +121,7 @@ def post_conversation_stream(
           examiner_role=payload.examiner_role,
         ):
           if kind == "meta":
+            examiner = value.get("examiner_name") or examiner
             yield _sse({"type": "meta", **value})
           elif kind == "token":
             yield _sse({"type": "token", "token": value})
@@ -128,7 +130,7 @@ def post_conversation_stream(
         if not reply_text:
           raise RuntimeError("Empty examiner reply.")
         yield _sse({"type": "reply", "reply": reply_text})
-        yield _sse({"type": "audio", "audio_url": speaking_reply_audio(reply_text, payload.session_id)})
+        yield _sse({"type": "audio", "audio_url": speaking_reply_audio(reply_text, payload.session_id, examiner)})
     except Exception as error:
       logger.error("Speaking stream failed: %s", error)
       yield _sse({"type": "error", "message": _UNAVAILABLE})

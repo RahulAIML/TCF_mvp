@@ -1148,9 +1148,75 @@ def _deliver(item: ListeningQuestionResponse, defer_audio: bool) -> ListeningQue
     return item.model_copy(update={"audio_url": fresh})
 
 
+# A learner never waits longer than this for a question: past it, a pooled or bank question is served.
+QUESTION_DEADLINE_SECONDS = float(os.getenv("LISTENING_QUESTION_DEADLINE_SECONDS", "35"))
+
+
+def _generate_fresh(level: str, question_number: int, defer_audio: bool, learner: str,
+                    session_id: Optional[str]) -> ListeningQuestionResponse:
+    """Build one question this learner has not seen (up to 3 tries). Does not mark it served."""
+    last_error: Exception | None = None
+    for _ in range(3):
+        try:
+            item = build_question(level, question_number, with_audio=not defer_audio)
+        except Exception as error:
+            last_error = error
+            continue
+        if _listening_blocked(learner, session_id, item):
+            last_error = RuntimeError("listening item already served to this learner")
+            continue
+        return item
+    raise RuntimeError(f"Listening generation failed for {level}: {last_error}")
+
+
+def _within_deadline(fn, seconds: float, on_late=None):
+    """Run fn on a worker thread. Returns (ok, value). On timeout, ok is False and the worker keeps going;
+    its late result goes to `on_late` instead of being thrown away. The learner never waits for it."""
+    import contextvars
+    lock = threading.Lock()
+    done = threading.Event()
+    state: Dict[str, Any] = {"abandoned": False}
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            value, error = context.run(fn), None
+        except BaseException as exc:  # noqa: BLE001 - reported to the waiting caller
+            value, error = None, exc
+        with lock:
+            state["value"], state["error"] = value, error
+            abandoned = state["abandoned"]
+            done.set()
+        if abandoned and error is None and on_late is not None:
+            try:
+                on_late(value)
+            except Exception as late_error:  # noqa: BLE001
+                logger.info("Late listening result not stored: %s", late_error)
+
+    threading.Thread(target=run, name="listening-deadline", daemon=True).start()
+    if not done.wait(max(seconds, 0.01)):
+        with lock:
+            if not done.is_set():
+                state["abandoned"] = True
+                return False, None
+    if state["error"] is not None:
+        raise state["error"]
+    return True, state["value"]
+
+
+def _bank_late_result(level: str, item: ListeningQuestionResponse) -> None:
+    """A question that finished after its learner gave up waiting still helps the next one."""
+    fp, sim = _listening_fp(item)
+    content_bank.insert_item(POOL.name, level, POOL.module, fp, sim, item.model_dump())
+
+
 def get_question(question_number: int, session_id: Optional[str] = None, defer_audio: bool = True,
                  target_level: Optional[str] = None) -> ListeningQuestionResponse:
-    """Serve a question from the durable pool when one is ready, otherwise generate one. Never repeats for this learner."""
+    """Serve a question from the durable pool when one is ready, otherwise generate one within a hard deadline.
+
+    Never repeats for this learner, and never waits longer than QUESTION_DEADLINE_SECONDS: past it a bank
+    question for the level is served instead.
+    """
     learner = active_learner(session_id)
     level = target_level.upper() if target_level and target_level.upper() in LISTENING_SPECS else level_for_question(question_number)
     for _ in range(max(POOL_TARGET, 1) + 3):
@@ -1162,22 +1228,24 @@ def get_question(question_number: int, session_id: Optional[str] = None, defer_a
         _listening_remember(learner, session_id, item)
         return _finish(item, defer_audio)
     last_error: Exception | None = None
-    for _ in range(3):
-        try:
-            item = build_question(level, question_number, with_audio=not defer_audio)
-        except Exception as error:
-            last_error = error
-            continue
-        if _listening_blocked(learner, session_id, item):
-            last_error = RuntimeError("listening item already served to this learner")
-            continue
-        _listening_remember(learner, session_id, item)
-        return _finish(item, defer_audio)
-    logger.warning("Listening generation failed for %s (%s); serving an offline item.", level, last_error)
+    try:
+        ok, fresh = _within_deadline(
+            lambda: _generate_fresh(level, question_number, defer_audio, learner, session_id),
+            QUESTION_DEADLINE_SECONDS,
+            on_late=lambda late: _bank_late_result(level, late),
+        )
+        if ok:
+            _listening_remember(learner, session_id, fresh)
+            return _finish(fresh, defer_audio)
+        last_error = TimeoutError(f"no question after {QUESTION_DEADLINE_SECONDS:.0f}s")
+    except Exception as error:
+        last_error = error
+    logger.warning("Listening generation failed for %s (%s); serving a bank question.", level, last_error)
     for _ in range(5):
         item = _offline_listening(level, question_number)
         if _listening_blocked(learner, session_id, item):
             continue
         _listening_remember(learner, session_id, item)
-        return _finish(item, defer_audio)
+        # Audio on demand: a bank question must never fail (or stall) because the speech provider is slow too.
+        return _finish(item, True)
     raise RuntimeError(f"No new listening question for {level}: {last_error}")

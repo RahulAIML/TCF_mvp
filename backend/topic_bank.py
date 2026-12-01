@@ -165,6 +165,15 @@ EXAMINERS = [
 ]
 
 
+_EXAMINER_TITLE = {name.lower(): title for name, title in EXAMINERS}
+
+
+def examiner_gender(name: str | None) -> str:
+    """"male" for an examinateur, "female" otherwise (an unknown name keeps the long-standing default voice)."""
+    title = _EXAMINER_TITLE.get((name or "").strip().lower())
+    return "male" if title == "examinateur" else "female"
+
+
 def pick_examiner(avoid: Iterable[str] = ()) -> tuple[str, str]:
     blocked = {name.strip().lower() for name in avoid if name}
     choices = [pair for pair in EXAMINERS if pair[0].lower() not in blocked]

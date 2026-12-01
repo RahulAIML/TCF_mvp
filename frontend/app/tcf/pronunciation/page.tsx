@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
+import { GENERATE_DEBOUNCE_MS } from "@/lib/slow-load";
 import { API_BASE_URL, authHeaders } from "@/services/api";
 import TcfAppShell from "@/components/TcfAppShell";
 import PronunciationTrainer from "@/components/PronunciationTrainer";
@@ -65,7 +66,10 @@ export default function PronunciationPage() {
     setPromptNote("");
     const level = levelFilter === "all" ? "A2" : levelFilter;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 90000);
+    let timer = 0;
+    // Wait before asking the AI for new prompts: leaving the page within the delay costs nothing.
+    const startTimer = window.setTimeout(() => {
+    timer = window.setTimeout(() => controller.abort(), 90000);
     fetch(`${API_BASE_URL}/api/pronunciation/prompts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
@@ -104,9 +108,12 @@ export default function PronunciationPage() {
         });
       })
       .finally(() => window.clearTimeout(timer));
+    }, GENERATE_DEBOUNCE_MS);
     return () => {
       cancelled = true;
+      window.clearTimeout(startTimer);
       window.clearTimeout(timer);
+      controller.abort();
     };
   }, [language, levelFilter]);
 
