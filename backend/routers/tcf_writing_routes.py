@@ -7,6 +7,8 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from sqlalchemy import insert as generic_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth import get_optional_user
@@ -179,25 +181,55 @@ def post_writing_assistant_stream(
   return StreamingResponse(_generate(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
 
+def _find_session(db: Session, user_id: int, session_id: str) -> TcfWritingSession | None:
+  return (
+    db.query(TcfWritingSession)
+    .filter(TcfWritingSession.session_id == session_id, TcfWritingSession.user_id == user_id)
+    .first()
+  )
+
+
+def _get_or_create_session(db: Session, user_id: int, session_id: str, mode: str) -> TcfWritingSession:
+  """The writing session for (user, session_id), created on first use. Safe when several requests race.
+
+  Task 1, 2 and 3 autosave in parallel for a brand-new session. A plain check-then-insert let two of them hit the
+  unique session_id index and fail with a 500. The insert is "do nothing if it exists" and is committed at once, so
+  the row lock is held for a moment only; every request then reads the one row and updates it.
+  """
+  existing = _find_session(db, user_id, session_id)
+  if existing is not None:
+    return existing
+  values = {"user_id": user_id, "session_id": session_id, "mode": mode, "is_submitted": False,
+            "created_at": datetime.utcnow(), "updated_at": datetime.utcnow()}
+  try:
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+      from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    elif dialect == "sqlite":
+      from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:
+      dialect_insert = None
+    if dialect_insert is not None:
+      db.execute(dialect_insert(TcfWritingSession).values(**values).on_conflict_do_nothing(index_elements=["session_id"]))
+    else:
+      db.execute(generic_insert(TcfWritingSession).values(**values))
+    db.commit()
+  except IntegrityError:
+    db.rollback()
+  found = _find_session(db, user_id, session_id)
+  if found is None:
+    # The id exists but belongs to another account: refuse, never touch that row.
+    raise HTTPException(status_code=409, detail="This writing session id is already in use. Start a new session.")
+  return found
+
+
 @router.post("/writing/save-progress", response_model=WritingProgressResponse)
 def post_save_writing_progress(
   payload: TcfWritingProgressRequest,
   db: Session = Depends(get_db),
   user: User = Depends(get_optional_user)
 ) -> WritingProgressResponse:
-  session = (
-    db.query(TcfWritingSession)
-    .filter(TcfWritingSession.session_id == payload.session_id, TcfWritingSession.user_id == user.id)
-    .first()
-  )
-
-  if session is None:
-    session = TcfWritingSession(
-      user_id=user.id,
-      session_id=payload.session_id,
-      mode=payload.mode
-    )
-    db.add(session)
+  session = _get_or_create_session(db, user.id, payload.session_id, payload.mode)
 
   steps_json = json.dumps(payload.steps, ensure_ascii=False)
   if payload.task_type == "task1":
@@ -228,14 +260,7 @@ def _task_inputs(payload: TcfWritingSubmitRequest) -> list[tuple[str, str, str]]
 
 
 def _save_submission(db: Session, user_id: int, payload: TcfWritingSubmitRequest, evaluations: dict) -> None:
-  session = (
-    db.query(TcfWritingSession)
-    .filter(TcfWritingSession.session_id == payload.session_id, TcfWritingSession.user_id == user_id)
-    .first()
-  )
-  if session is None:
-    session = TcfWritingSession(user_id=user_id, session_id=payload.session_id, mode=payload.mode)
-    db.add(session)
+  session = _get_or_create_session(db, user_id, payload.session_id, payload.mode)
 
   session.task1_prompt = payload.task1_prompt
   session.task2_prompt = payload.task2_prompt

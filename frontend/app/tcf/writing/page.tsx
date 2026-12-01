@@ -645,23 +645,34 @@ export default function WritingPage() {
 
   // Persist practice steps / exam drafts to the server (debounced; only tasks that changed).
   const lastServerSaveRef = useRef<Partial<Record<TcfWritingTaskType, string>>>({});
+  // The first save of a session creates its row, so it goes out alone; the other tasks follow once it is stored.
+  const createdSessionRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isStarted || !mode || !sessionIdRef.current) return;
     const timeout = window.setTimeout(() => {
+      const sessionId = sessionIdRef.current as string;
+      const requests: Array<() => Promise<unknown>> = [];
       for (const task of TASKS) {
         if (!prompts[task]) continue;
         const steps = mode === "practice" ? stepValues[task] : { draft: drafts[task] };
-        const signature = `${sessionIdRef.current}|${prompts[task]}|${JSON.stringify(steps)}`;
+        const signature = `${sessionId}|${prompts[task]}|${JSON.stringify(steps)}`;
         if (lastServerSaveRef.current[task] === signature) continue;
         lastServerSaveRef.current[task] = signature;
-        void saveTcfWritingProgress({
-          session_id: sessionIdRef.current as string,
-          mode,
-          task_type: task,
-          steps,
-          task_prompt: prompts[task]
-        }).catch(() => undefined);
+        requests.push(() =>
+          saveTcfWritingProgress({ session_id: sessionId, mode, task_type: task, steps, task_prompt: prompts[task] })
+            .catch(() => undefined)
+        );
       }
+      if (!requests.length) return;
+      void (async () => {
+        if (createdSessionRef.current !== sessionId) {
+          createdSessionRef.current = sessionId;
+          await requests[0]();
+          await Promise.all(requests.slice(1).map((send) => send()));
+        } else {
+          await Promise.all(requests.map((send) => send()));
+        }
+      })();
     }, 1500);
     return () => window.clearTimeout(timeout);
   }, [stepValues, drafts, prompts, mode, isStarted]);
