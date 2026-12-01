@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { SLOW_MESSAGE, useSlow } from "@/lib/slow-load";
+import { GENERATE_DEBOUNCE_MS, SLOW_MESSAGE, useSlow } from "@/lib/slow-load";
 import TcfAppShell from "@/components/TcfAppShell";
 import ExamContainer from "@/components/ExamContainer";
 import ListeningQuestionCard from "@/components/ListeningQuestionCard";
@@ -529,7 +529,9 @@ export default function ListeningExamPage() {
   useEffect(() => {
     const urlMode = new URLSearchParams(window.location.search).get("mode");
     if (urlMode === "exam" || mode !== "practice") return;
-    topUpPracticeQueue(practiceLevel);
+    // Wait before asking the AI: a visitor who leaves within the delay costs no question and no audio.
+    const timer = window.setTimeout(() => topUpPracticeQueue(practiceLevel), GENERATE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, practiceLevel]);
 

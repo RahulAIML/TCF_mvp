@@ -20,3 +20,9 @@ export function useSlow(active: boolean, ms = 90000): boolean {
 }
 
 export const SLOW_MESSAGE = "The service is temporarily unavailable. Please try again.";
+
+/**
+ * Pages that prepare content on mount wait this long first. A visitor who leaves within it (a mis-click, a quick
+ * look) costs no AI call; the cleanup of the effect cancels the timer and aborts anything already sent.
+ */
+export const GENERATE_DEBOUNCE_MS = 2500;

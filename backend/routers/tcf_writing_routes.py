@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth import get_optional_user
+from inflight import Coalescer
 from database import SessionLocal, get_db
 from models import TcfWritingSession, User
 from schemas import (
@@ -41,6 +42,8 @@ from tcf_ai_service import (
 )
 
 logger = logging.getLogger("tcf.writing")
+_TASKS_FLIGHT = Coalescer()
+
 router = APIRouter(prefix="/tcf", tags=["tcf", "writing"])
 
 _UNAVAILABLE = "Le service d'évaluation est momentanément indisponible. Réessayez dans un instant."
@@ -62,7 +65,12 @@ def post_generate_writing_tasks(
 ) -> TcfGenerateWritingTasksResponse:
   try:
     import resilience
-    prompts = resilience.retry(lambda: generate_tcf_writing_tasks(payload.session_id), attempts=3, base=0.4)
+    from learner import current_learner
+    # The same session asking twice within moments (double click, two tabs) shares one generation.
+    prompts = _TASKS_FLIGHT.run(
+      (payload.session_id, current_learner()),
+      lambda: resilience.retry(lambda: generate_tcf_writing_tasks(payload.session_id), attempts=3, base=0.4),
+    )
   except Exception as error:
     logger.error("writing task generation failed: %s", error)
     raise HTTPException(status_code=503, detail="Impossible de générer les consignes pour le moment. Réessayez.") from error
