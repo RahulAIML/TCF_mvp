@@ -184,6 +184,59 @@ def _drop_isolated_edge_events(x: np.ndarray, rms: np.ndarray, start: int, end: 
   return (end if from_end else start), removed_ms
 
 
+class _Signal:
+  """
+  The samples with the DC offset removed, as float64, produced one slice at a time from the original 16-bit data.
+  A two-minute piece as one float64 array is 23 MB and the old code made about five of them (115 MB per piece,
+  measured); every use here is a slice, so only the slice being looked at is ever converted.
+  """
+
+  def __init__(self, raw: np.ndarray) -> None:
+    self.raw = raw
+    self.mean = float(np.mean(raw, dtype=np.float64))
+
+  def __len__(self) -> int:
+    return len(self.raw)
+
+  def __getitem__(self, s: slice) -> np.ndarray:
+    return self.raw[s].astype(np.float64) - self.mean
+
+
+_CHUNK_FRAMES = 500  # 5 s of 10 ms frames per step when a pass covers the whole piece
+
+
+def _signal_rms(x: _Signal, frame: int) -> np.ndarray:
+  n = len(x) // frame
+  if n == 0:
+    return np.zeros(0)
+  parts = []
+  for a in range(0, n, _CHUNK_FRAMES):
+    b = min(n, a + _CHUNK_FRAMES)
+    blocks = x[a * frame: b * frame].reshape(b - a, frame)
+    parts.append(np.sqrt(np.mean(blocks ** 2, axis=1)))
+  return np.concatenate(parts)
+
+
+def _render(x: _Signal, start: int, end: int, fi: int, fo: int, pad: int) -> bytes:
+  """The samples [start, end) faded in over `fi` and out over `fo`, with `pad` zeros each side, as 16-bit PCM."""
+  out = bytearray(np.zeros(pad, dtype="<i2").tobytes())
+  length = end - start
+  step = _CHUNK_FRAMES * 240
+  for a in range(0, length, step):
+    b = min(length, a + step)
+    seg = x[start + a: start + b]
+    if fi > 0 and a < fi:
+      k = min(b, fi)
+      seg[: k - a] *= (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, fi)))[a:k]
+    if fo > 0 and b > length - fo:
+      k = max(a, length - fo)
+      ramp = 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fo))
+      seg[k - a:] *= ramp[k - (length - fo): b - (length - fo)]
+    out += np.clip(np.round(seg), -32768, 32767).astype("<i2").tobytes()
+  out += np.zeros(pad, dtype="<i2").tobytes()
+  return bytes(out)
+
+
 def _speech_level(rms: np.ndarray) -> float:
   if len(rms) == 0:
     return 0.0
@@ -198,10 +251,9 @@ def clean_pcm(pcm: bytes, rate: int = 24000) -> tuple[bytes, CleanReport]:
     if len(pcm) < 2 * rate * MIN_SPEECH_MS // 1000:
       return pcm, report
     raw = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype="<i2")
-    x = raw.astype(np.float64)
-    x = x - np.mean(x)
+    x = _Signal(raw)
     frame = rate * FRAME_MS // 1000
-    rms = _frame_rms(x, frame)
+    rms = _signal_rms(x, frame)
     ref = _speech_level(rms)
     if len(rms) < MIN_SPEECH_MS // FRAME_MS or ref < 50:  # no clear speech (silence, or too quiet to judge)
       return pcm, report
@@ -269,21 +321,17 @@ def clean_pcm(pcm: bytes, rate: int = 24000) -> tuple[bytes, CleanReport]:
 
     # The speech itself, faded at both ends, with a short pad of TRUE silence (zeros) around it. The pad is never
     # copied from the original: right after a removed burst the original is noise, not silence.
-    seg = x[start * frame: end * frame].copy()
-    fi = min(len(seg) // 4, rate * FADE_IN_MS // 1000)
-    fo = min(len(seg) // 4, rate * FADE_OUT_MS // 1000)
-    if fi > 0:
-      seg[:fi] *= 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, fi))
-    if fo > 0:
-      seg[-fo:] *= 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fo))
-    pad = np.zeros(rate * KEEP_PAD_MS // 1000)
-    out = np.concatenate([pad, seg, pad])
+    seg_len = (end - start) * frame
+    fi = min(seg_len // 4, rate * FADE_IN_MS // 1000)
+    fo = min(seg_len // 4, rate * FADE_OUT_MS // 1000)
+    pad = rate * KEEP_PAD_MS // 1000
+    out = _render(x, start * frame, end * frame, fi, fo, pad)
 
     # Net change at each end, in ms (the pad is silence we add, so this can be negative if the start was tight).
-    report.trimmed_head_ms = (start * frame - len(pad)) * 1000.0 / rate
-    report.trimmed_tail_ms = (len(x) - end * frame - len(pad)) * 1000.0 / rate
+    report.trimmed_head_ms = (start * frame - pad) * 1000.0 / rate
+    report.trimmed_tail_ms = (len(x) - end * frame - pad) * 1000.0 / rate
     report.changed = True
-    return np.clip(np.round(out), -32768, 32767).astype("<i2").tobytes(), report
+    return out, report
   except Exception as exc:  # never let cleaning break generation
     logger.warning("audio clean skipped: %s", exc)
     return pcm, CleanReport()

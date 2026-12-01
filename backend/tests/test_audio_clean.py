@@ -464,3 +464,25 @@ def test_the_measured_ending_is_removed_without_touching_the_words(monkeypatch):
   y = samples(out)
   body = y[RATE // 10: len(speech)]
   assert abs(20 * np.log10(rms(body) / rms(speech))) < 1.0
+
+
+def test_a_two_minute_piece_is_cleaned_without_copying_it_into_memory_again_and_again():
+    # A long recording is voiced in ~2-minute pieces. The cleaner used to hold ~5 float64 copies of the whole
+    # piece (115 MB measured), enough for two simultaneous jobs to approach the 512 MB limit.
+    import tracemalloc
+
+    import numpy as np
+
+    import audio_clean
+
+    rate = 24000
+    t = np.arange(rate * 120) / rate
+    speech = ((np.sin(2 * np.pi * 3 * t) > -0.3) * 6000 * np.sin(2 * np.pi * 140 * t)).astype("<i2")
+    pcm = np.zeros(rate // 2, dtype="<i2").tobytes() + speech.tobytes() + np.zeros(rate // 2, dtype="<i2").tobytes()
+    del t, speech
+    tracemalloc.start()
+    out, report = audio_clean.clean_pcm(pcm, rate)
+    peak_mb = tracemalloc.get_traced_memory()[1] / 1e6
+    tracemalloc.stop()
+    assert report.changed and len(out) > rate * 2 * 100
+    assert peak_mb < 2.5 * len(pcm) / 1e6, f"cleaning a {len(pcm) / 1e6:.0f} MB piece peaked at {peak_mb:.0f} MB"
