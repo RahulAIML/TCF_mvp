@@ -2,8 +2,11 @@
 
 import { useEffect, useState } from "react";
 
-/** True once a loading flag has stayed on for `ms`. The spinner should be replaced by a retry. */
-export function useSlow(active: boolean, ms = 20000): boolean {
+/**
+ * True once a loading flag has stayed on for `ms`. The spinner should be replaced by a retry.
+ * Live generation normally takes 10-40 s, so this only fires for a request that is genuinely stuck.
+ */
+export function useSlow(active: boolean, ms = 90000): boolean {
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     if (!active) {

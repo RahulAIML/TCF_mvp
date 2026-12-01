@@ -65,7 +65,7 @@ export default function PronunciationPage() {
     setPromptNote("");
     const level = levelFilter === "all" ? "A2" : levelFilter;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 20000);
+    const timer = window.setTimeout(() => controller.abort(), 90000);
     fetch(`${API_BASE_URL}/api/pronunciation/prompts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },

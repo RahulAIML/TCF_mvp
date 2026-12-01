@@ -90,14 +90,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Fetch with a 20s timeout. Network, CORS and 502s are retried, then the caller can show Retry. */
+/**
+ * Content is generated live and can take 15-40 s, so a request gets REQUEST_TIMEOUT_MS before it is given up.
+ * A slow request is never cancelled and re-sent: the server would still be working on the first one, and
+ * re-sending piled duplicate work onto it. Only quick failures (connection dropped, 502/503 while the server
+ * restarts) are retried.
+ */
+export const REQUEST_TIMEOUT_MS = 120000;
+
 export async function apiFetch(input: string, init: RequestInit = {}, attempts = 3): Promise<Response> {
   const retryable = !input.includes("/submit");
   let lastError: unknown;
   const tries = retryable ? attempts : 1;
   for (let attempt = 0; attempt < tries; attempt++) {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 20000);
+    const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       const res = await fetch(input, { ...init, signal: init.signal ?? controller.signal });
       const again = retryable && [408, 429, 500, 502, 503, 504].includes(res.status) && attempt < tries - 1;
@@ -105,8 +112,10 @@ export async function apiFetch(input: string, init: RequestInit = {}, attempts =
       lastError = new Error("The service is temporarily unavailable. Please try again.");
     } catch (error) {
       const aborted = error instanceof DOMException && error.name === "AbortError";
-      const network = error instanceof TypeError || aborted;
-      lastError = network
+      if (aborted) {
+        throw new Error("This is taking longer than usual. Please try again.");
+      }
+      lastError = error instanceof TypeError
         ? new Error("The service is temporarily unavailable. Please try again.")
         : error;
       if (attempt === tries - 1) throw lastError instanceof Error ? lastError : friendlyNetworkError(error);
