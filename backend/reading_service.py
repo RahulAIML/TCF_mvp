@@ -498,6 +498,9 @@ _READING_POOL = content_bank.DurablePool(
     fingerprint_of=lambda item: dedupe.fingerprint(item.text),
     simhash_of=lambda item: dedupe.simhash_of(item.text),
     load=lambda payload: TcfExamQuestion.model_validate(payload),
+    # C1/C2 take about 40 s to write and check. A small stock, replaced one-for-one after each serve, makes the next
+    # question instant without any boot-time or idle generation.
+    lazy_targets={"C1": int(os.getenv("READING_POOL_C1", "2")), "C2": int(os.getenv("READING_POOL_C2", "2"))},
 )
 
 
@@ -580,6 +583,7 @@ def get_reading_question(
     fp, sim = _reading_ids(question)
     _served.add(session_id, _item_fp(question))
     content_bank.remember(learner, "reading", fp, sim, label=question.text[:180])
+    _READING_POOL.refill_soon(level)
     if exam_key and session_id:
         _exam_cache_put(exam_key, question)
         content_bank.save_exam(learner, session_id, "reading", str(question_number), fp, question.model_dump())
