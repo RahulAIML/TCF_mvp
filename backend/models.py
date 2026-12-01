@@ -304,6 +304,18 @@ class ExamSlot(Base):
   created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class StoredAudioChunk(Base):
+  """One 1 MB piece of a large recording. Pieces are written one at a time, so saving never holds the whole file."""
+  __tablename__ = "stored_audio_chunks"
+
+  name = Column(String(200), primary_key=True)
+  idx = Column(Integer, primary_key=True)
+  total = Column(Integer, nullable=False)
+  mime = Column(String(40), nullable=False, default="audio/mpeg")
+  content = Column(LargeBinary, nullable=False)
+  created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class StoredAudio(Base):
   """MP3/WAV bytes so a restart or a second instance can still serve the URL."""
   __tablename__ = "stored_audio"

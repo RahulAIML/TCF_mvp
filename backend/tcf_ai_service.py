@@ -76,7 +76,7 @@ def _gen_config(**kwargs: Any) -> "types.GenerateContentConfig":
 
 # At most this many model calls run at once. A burst (several students, or one page asking for many things)
 # waits its turn instead of everything running together, timing out and being retried on top of itself.
-_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "2"))))
+_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "3"))))
 _LLM_QUEUE_WAIT_SECONDS = float(os.getenv("LLM_QUEUE_WAIT_SECONDS", "90"))
 
 

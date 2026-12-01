@@ -644,16 +644,27 @@ def _synthesize_piece(text: str, voice: VoiceConfig, provider: str) -> AudioResu
     raise RuntimeError(f"{provider} failed: {last}")
 
 
-def synthesize_long(
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def synthesize_long_to_file(
     text: str,
     voice_id: str,
     on_progress: Optional[Callable[[int, int], None]] = None,
-) -> AudioResult:
+) -> tuple[str, str]:
     """
-    Voice text of any allowed length one piece at a time, then join the MP3 pieces. Memory stays small because a
-    piece is encoded and kept as MP3 before the next one starts. The whole recording uses one provider (pieces from
-    two providers differ in sample rate), so if a piece cannot be made, the recording restarts on the other one.
+    Voice text of any allowed length one piece at a time, appending each MP3 piece to a file as soon as it is
+    made, so memory holds one piece and never the whole recording. Returns (path of the finished MP3, provider).
+    The whole recording uses one provider (pieces from two providers differ in sample rate), so if a piece cannot
+    be made, the recording restarts on the other one. A failed recording leaves no file behind.
     """
+    import audio_store
+    from listening_service import strip_mp3_metadata
+
     text = text.strip()
     if not text:
         raise ValueError("Text must not be empty.")
@@ -661,34 +672,64 @@ def synthesize_long(
         raise ValueError(f"Text exceeds maximum length of {MAX_LONG_TEXT_LENGTH} characters.")
     voice = get_voice(voice_id)
     pieces = split_for_speech(text)
-    from listening_service import join_mp3
+    path = os.path.join(audio_store._dir(), f".long_{uuid.uuid4().hex}.part")
 
     providers = ["gemini"] + (["elevenlabs"] if _ELEVENLABS_API_KEY else [])
     failure: Exception | None = None
-    for provider in providers:
-        parts: list[bytes] = []
-        try:
-            for index, piece in enumerate(pieces):
+    try:
+        for provider in providers:
+            done = 0
+            try:
+                with open(path, "wb") as out:  # reopening truncates: a retry on the other provider starts clean
+                    for index, piece in enumerate(pieces):
+                        if on_progress:
+                            on_progress(index, len(pieces))
+                        result = _synthesize_piece(piece, voice, provider)
+                        if result["extension"] != "mp3":
+                            raise RuntimeError("The MP3 encoder is not available for long audio.")
+                        out.write(strip_mp3_metadata(result["data"]))
+                        del result
+                        done += 1
                 if on_progress:
-                    on_progress(index, len(pieces))
-                result = _synthesize_piece(piece, voice, provider)
-                if result["extension"] != "mp3":
-                    raise RuntimeError("The MP3 encoder is not available for long audio.")
-                parts.append(result["data"])
-            if on_progress:
-                on_progress(len(pieces), len(pieces))
-            return {
-                "data": join_mp3(parts),
-                "extension": "mp3",
-                "mime_type": "audio/mpeg",
-                "provider": provider,
-                "provider_voice": voice["gemini_voice_name"] if provider == "gemini" else voice["elevenlabs_voice_id"],
-            }
-        except Exception as error:  # noqa: BLE001 - try the next provider from the start
-            failure = error
-            logger.warning("Long audio with %s failed after %d of %d pieces: %s", provider, len(parts), len(pieces), error)
-            del parts
-    raise RuntimeError(f"Audio generation failed: {failure}")
+                    on_progress(len(pieces), len(pieces))
+                return path, provider
+            except Exception as error:  # noqa: BLE001 - try the next provider from the start
+                failure = error
+                logger.warning("Long audio with %s failed after %d of %d pieces: %s", provider, done, len(pieces), error)
+        raise RuntimeError(f"Audio generation failed: {failure}")
+    except BaseException:
+        _remove_quietly(path)
+        raise
+
+
+def synthesize_long(
+    text: str,
+    voice_id: str,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> AudioResult:
+    """The same recording as bytes, for callers limited to a few thousand characters (the file is removed)."""
+    path, provider = synthesize_long_to_file(text, voice_id, on_progress)
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    finally:
+        _remove_quietly(path)
+    voice = get_voice(voice_id)
+    return {
+        "data": data,
+        "extension": "mp3",
+        "mime_type": "audio/mpeg",
+        "provider": provider,
+        "provider_voice": voice["gemini_voice_name"] if provider == "gemini" else voice["elevenlabs_voice_id"],
+    }
+
+
+def save_audio_file(path: str, voice_id: str) -> str:
+    """Store a finished recording that is already on disk. Returns its URL path."""
+    import audio_store
+
+    safe_id = voice_id.replace("/", "_")
+    return audio_store.save_file(f"tts_{safe_id}_{uuid.uuid4().hex[:8]}.mp3", path, "audio/mpeg")
 
 
 def generate_tts_audio(text: str, voice_id: str, on_progress: Optional[Callable[[int, int], None]] = None) -> str:
@@ -698,9 +739,9 @@ def generate_tts_audio(text: str, voice_id: str, on_progress: Optional[Callable[
     Raises ValueError for bad input, RuntimeError for provider failure.
     """
     if len(text.strip()) > TTS_CHUNK_CHARS:
-        result = synthesize_long(text, voice_id, on_progress)
-    else:
-        result = synthesize(text, voice_id)
-        if on_progress:
-            on_progress(1, 1)
+        path, _provider = synthesize_long_to_file(text, voice_id, on_progress)
+        return save_audio_file(path, voice_id)
+    result = synthesize(text, voice_id)
+    if on_progress:
+        on_progress(1, 1)
     return save_audio(result, voice_id)[1]

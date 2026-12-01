@@ -115,7 +115,7 @@ def available(url_or_name: str | None) -> bool:
     db = SessionLocal()
     try:
         row = db.execute(text("SELECT 1 FROM stored_audio WHERE name = :name"), {"name": name}).first()
-        return row is not None
+        return row is not None or _chunks_complete(db, name) is not None
     finally:
         db.close()
 
@@ -151,6 +151,110 @@ def load(url_or_name: str) -> tuple[bytes, str] | None:
     return data, mime
 
 
+SINGLE_ROW_MAX = 4 * 1024 * 1024
+CHUNK_BYTES = 1024 * 1024
+
+
+def save_file(name: str, src_path: str, mime: str = "audio/mpeg") -> str:
+    """
+    Move a finished recording into place and store it durably without ever holding all of it in memory.
+    Small files are one database row; large ones are stored 1 MB at a time, one transaction per piece.
+    `src_path` must be inside the audio folder so the move is a rename, not a copy.
+    """
+    clean = safe_name(name)
+    if clean is None or not os.path.isfile(src_path) or os.path.getsize(src_path) == 0:
+        raise ValueError("Invalid audio name or empty audio.")
+    ensure_schema()
+    dest = _path(clean)
+    os.replace(src_path, dest)
+    size = os.path.getsize(dest)
+    if size <= SINGLE_ROW_MAX:
+        with open(dest, "rb") as handle:
+            return save(clean, handle.read(), mime)
+    total = -(-size // CHUNK_BYTES)
+    db = SessionLocal()
+    try:
+        db.execute(text("DELETE FROM stored_audio_chunks WHERE name = :name"), {"name": clean})
+        db.commit()
+        with open(dest, "rb") as handle:
+            for index in range(total):
+                db.execute(
+                    text(
+                        "INSERT INTO stored_audio_chunks (name, idx, total, mime, content, created_at) "
+                        "VALUES (:name, :idx, :total, :mime, :content, :now)"
+                    ),
+                    {"name": clean, "idx": index, "total": total, "mime": mime,
+                     "content": handle.read(CHUNK_BYTES), "now": datetime.utcnow()},
+                )
+                db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not store large audio %s in the database; the file is still being returned.", clean)
+    finally:
+        db.close()
+    return f"/audio/{clean}"
+
+
+def _chunks_complete(db, name: str) -> tuple[int, str] | None:
+    """(number of pieces, mime) when every piece of a large recording is stored, else None."""
+    head = db.execute(
+        text("SELECT total, mime FROM stored_audio_chunks WHERE name = :name AND idx = 0"), {"name": name}
+    ).first()
+    if head is None:
+        return None
+    have = db.execute(text("SELECT COUNT(*) FROM stored_audio_chunks WHERE name = :name"), {"name": name}).scalar()
+    return (int(head[0]), head[1] or _mime_for(name)) if have == head[0] else None
+
+
+def _restore_from_chunks(name: str, path: str) -> str | None:
+    """Rebuild a large recording on disk one piece at a time. Returns its mime, or None if it is not all there."""
+    db = SessionLocal()
+    part = f"{path}.part"
+    try:
+        found = _chunks_complete(db, name)
+        if found is None:
+            return None
+        total, mime = found
+        with open(part, "wb") as out:
+            for index in range(total):
+                row = db.execute(
+                    text("SELECT content FROM stored_audio_chunks WHERE name = :name AND idx = :idx"),
+                    {"name": name, "idx": index},
+                ).first()
+                if row is None:
+                    raise OSError("missing piece")
+                out.write(bytes(row[0]))
+        os.replace(part, path)
+        return mime
+    except OSError as error:
+        logger.warning("Could not restore large audio %s: %s", name, error)
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        return None
+    finally:
+        db.close()
+
+
+def sweep_partials(max_age_seconds: float = 3600.0) -> int:
+    """Remove temporary files left behind by a job that was cut off. Returns how many were removed."""
+    import time
+
+    removed = 0
+    folder = _dir()
+    for entry in os.listdir(folder):
+        if entry.endswith(".part"):
+            full = os.path.join(folder, entry)
+            try:
+                if time.time() - os.path.getmtime(full) > max_age_seconds:
+                    os.remove(full)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def ensure_local(url_or_name: str) -> tuple[str, str] | None:
     """Path and mime of the recording on disk. If the disk copy is gone it is restored from the database first.
 
@@ -173,7 +277,8 @@ def ensure_local(url_or_name: str) -> tuple[str, str] | None:
     finally:
         db.close()
     if row is None or not row[0]:
-        return None
+        mime = _restore_from_chunks(name, path)
+        return (path, mime) if mime else None
     mime = row[1] or _mime_for(name)
     part = f"{path}.part"
     try:

@@ -191,6 +191,8 @@ async def on_startup() -> None:
   diagnostics.log_startup(_deploy_commit())
   diagnostics.start_memory_logger()
   memory_guard.start_watchdog()
+  import audio_store
+  audio_store.sweep_partials()
   # Stored questions made before the quality guards existed are marked used so nobody is served them.
   import pool_retire
   pool_retire.run_in_background()
