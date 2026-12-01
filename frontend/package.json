@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "e2e:download": "playwright test -c playwright.download.config.ts"
   },
   "dependencies": {
     "@radix-ui/react-progress": "^1.1.8",

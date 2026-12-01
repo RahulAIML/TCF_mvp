@@ -94,7 +94,7 @@ test("listening opens on Practice, not the mock exam", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Listening Mock Exam" })).toHaveCount(0);
 });
 
-test("listening mock exam reaches a results screen and counts only opened questions", async ({ page }) => {
+test("listening mock exam reaches a results screen scored over the full 39 (unopened count as unanswered)", async ({ page }) => {
   await mockListening(page, "ok");
   await page.goto("/tcf/listening-exam?mode=exam");
   await page.getByRole("tab", { name: "Mock Exam" }).click();
@@ -108,7 +108,7 @@ test("listening mock exam reaches a results screen and counts only opened questi
   await expect(note).toHaveCount(1);
   await page.getByRole("button", { name: "Submit anyway" }).click();
 
-  await expect(page.getByRole("heading", { name: "You scored 1 / 1" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "You scored 1 / 39" })).toBeVisible();
   await expect(page.getByText("NCLC: not assigned.")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Question review" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Submit Exam" })).toHaveCount(0);
