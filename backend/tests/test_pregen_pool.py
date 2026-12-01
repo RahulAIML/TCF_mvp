@@ -89,8 +89,10 @@ def test_expired_items_are_discarded():
     assert pool.take("k") is None
 
 
-def test_warm_all_fills_registered_warm_keys():
+def test_warm_all_fills_registered_warm_keys(monkeypatch):
     pool = PregenPool("t_warm", lambda key: key, target=1, warm_keys=("B1",))
+    # Only this pool: with every real pool registered, the single worker would be busy with their jobs first.
+    monkeypatch.setattr(pregen_pool, "_REGISTRY", [pool])
     pregen_pool.warm_all()
     assert _wait_for(lambda: pool.stats().get("B1", {}).get("ready") == 1)
     assert "t_warm" in pregen_pool.all_stats()

@@ -80,6 +80,62 @@ def test_role_play_prompt_puts_the_examiner_in_character_not_in_examiner_mode():
     assert "examinatrice TCF" not in prompt and "examinateur TCF" not in prompt
 
 
+def test_topic_bank_role_play_topic_becomes_a_candidate_card_and_a_character():
+    import topic_bank
+    topic = topic_bank.speaking_topic("role_play")
+    assert "L'examinateur joue" in topic                      # how topic_bank writes it
+    card, role = ai.role_play_card_and_role(topic)
+    assert "examinateur" not in card.lower() and "Vous parlez avec" in card
+    assert role and role != ai._GENERIC_ROLE
+    assert ai.scenario_card_for("role_play", topic) == card
+    assert ai.scenario_card_for("basic_interaction", topic) is None
+
+
+def test_curated_and_free_text_cards_keep_their_role():
+    curated = ai.TCF_ROLE_PLAYS[2]
+    assert ai.role_play_card_and_role(curated["card"]) == (curated["card"], curated["role"])
+    free = "Vous voulez acheter un vélo d'occasion. Posez des questions sur le prix, l'état et la garantie."
+    assert ai.role_play_card_and_role(free, "vendeur") == (free, "vendeur")
+    assert ai.role_play_card_and_role(free)[1] == ai._GENERIC_ROLE
+
+
+def test_fallback_start_with_a_narrating_reply_is_replaced_by_a_greeting(monkeypatch):
+    import topic_bank
+    monkeypatch.setattr(ai, "_generate_text", lambda prompt, temperature=0.4: "Bonjour, je m'appelle Claire. Vous venez vous inscrire.")
+    monkeypatch.setattr(ai, "speaking_reply_audio", lambda text, sid: None)
+    out = ai.generate_tcf_speaking_reply("__START__", [], "role_play", session_topic=topic_bank.speaking_topic("role_play"))
+    assert out["reply"] in ai.GENERIC_ROLE_GREETINGS
+    assert out["scenario_card"] and "examinateur" not in out["scenario_card"].lower() and out["examiner_role"]
+
+
+def test_stale_pooled_role_play_openings_are_discarded(monkeypatch):
+    import speaking_pregen
+    stale = {"reply": "Bonjour, je m'appelle Sophie. Vous venez vous inscrire à un cours.", "audio_url": "/audio/old.mp3",
+             "session_topic": "Ancienne situation numéro un", "examiner_name": "Sophie Martin"}
+    no_card = {"reply": "Bonjour, que puis-je faire pour vous ?", "audio_url": "/audio/old2.mp3",
+               "session_topic": "Ancienne situation numéro deux", "examiner_name": "Sophie Martin"}
+    fresh = {"reply": "Bonjour, bienvenue au centre ! Qu'est-ce que je peux faire pour vous ?", "audio_url": "/audio/new.mp3",
+             "session_topic": "Vous voulez vous inscrire à un cours de yoga. Posez des questions sur les horaires et les tarifs.",
+             "examiner_name": "Sophie Martin", "examiner_role": "réceptionniste", "scenario_card": "Vous voulez vous inscrire à un cours de yoga."}
+    queue = iter([stale, no_card, fresh])
+    monkeypatch.setattr(speaking_pregen.opening_pool, "take", lambda key: next(queue, None))
+    served = speaking_pregen.take_opening("role_play", "practice", False, "stale-pool-session")
+    assert served["audio_url"] == "/audio/new.mp3"
+
+
+def test_offline_role_play_template_greets_in_character_with_a_card(monkeypatch):
+    import speaking_pregen
+    monkeypatch.setattr(speaking_pregen.opening_pool, "take", lambda key: None)
+
+    def down(**kwargs):
+        raise RuntimeError("model down")
+
+    monkeypatch.setattr(speaking_pregen, "generate_tcf_speaking_reply", down)
+    out = speaking_pregen.take_opening("role_play", "practice", False, "offline-session")
+    assert out["reply"] in ai.GENERIC_ROLE_GREETINGS
+    assert out["scenario_card"] and out["examiner_role"] and "examinateur" not in out["scenario_card"].lower()
+
+
 def test_opinion_and_interview_keep_the_examiner_and_cards():
     prompt, topic, name, role = ai._build_speaking_prompt("__START__", [], "opinion", "practice", False, None, None)
     assert role is None and f"Tu es {name}" in prompt

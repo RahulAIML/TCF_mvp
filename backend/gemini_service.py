@@ -134,12 +134,15 @@ class GeminiService:
     """Gemini calls for the speaking, pronunciation and vocabulary modules."""
 
     @staticmethod
-    def assess_speaking_pronunciation(turns: List[Tuple[bytes, str, str]]) -> Dict[str, Any]:
+    def assess_speaking_pronunciation(turns: List[Tuple[bytes, str, str]], prefiltered: bool = False) -> Dict[str, Any]:
         """
         Pronunciation assessment from the candidate's recorded turns: (audio bytes, mime, transcript) each.
-        Silent turns are skipped; returns a no-speech result when nothing is left.
+        Silent turns are skipped (unless the caller already did that); returns a no-speech result when none is left.
         """
-        spoken = [(audio, mime, text) for audio, mime, text in turns if audio and has_speech(audio, mime)]
+        spoken = [
+            (audio, mime, text) for audio, mime, text in turns
+            if audio and (prefiltered or has_speech(audio, mime))
+        ]
         if not spoken:
             return no_speech_speaking_pronunciation()
         contents: List[Any] = [

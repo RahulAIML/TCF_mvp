@@ -199,34 +199,31 @@ def test_the_switch_turns_it_off(monkeypatch):
 # ------------------------------- through the real pipeline -------------------------------
 
 def _fake_gemini(monkeypatch, pcm_bytes):
-  class _Inline:
+  class _Audio:
     data = pcm_bytes
 
-  class _Part:
-    inline_data = _Inline()
+  class _Interaction:
+    output_audio = _Audio()
 
-  class _Resp:
-    candidates = [type("C", (), {"content": type("K", (), {"parts": [_Part()]})()})()]
-
-  class _Models:
-    def generate_content(self, **kw):
-      return _Resp()
+  class _Interactions:
+    def create(self, **kw):
+      return _Interaction()
 
   class _Client:
     def __init__(self, **kw):
-      self.models = _Models()
+      self.interactions = _Interactions()
 
   fake_genai = types.ModuleType("google.genai")
   fake_genai.Client = _Client
   fake_types = types.ModuleType("google.genai.types")
-  for n in ("GenerateContentConfig", "SpeechConfig", "VoiceConfig", "PrebuiltVoiceConfig"):
-    setattr(fake_types, n, lambda **kw: kw)
+  fake_types.HttpOptions = lambda **kw: kw
   fake_genai.types = fake_types
   monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
   monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
   import google
   monkeypatch.setattr(google, "genai", fake_genai, raising=False)
   monkeypatch.setattr(tts, "_GEMINI_API_KEY", "x")
+  monkeypatch.setattr(tts, "_gemini_tts_client", None)
 
 
 def _decode(mp3):
@@ -273,6 +270,18 @@ def test_a_burst_with_codec_ramps_at_the_edges_is_still_found():
   y = samples(out)
   assert report.burst_head_ms >= 60 and report.burst_tail_ms >= 150
   assert edge_noise_ms(y, "head") == 0 and edge_noise_ms(y, "tail") == 0
+
+
+def test_a_full_scale_tail_burst_is_gone_from_the_mp3():
+  """The burst seen in production is ~0.06-0.18 s at the rails, after the last word."""
+  speech = sentence()
+  burst = np.clip(rng.standard_normal(int(RATE * 0.12)) * 22000, -32767, 32767)
+  dirty = pcm(np.concatenate([speech, burst]))
+  cleaned, report = ac.clean_pcm(dirty, RATE)
+  assert report.burst_tail_ms >= 60
+  assert edge_noise_ms(samples(cleaned), "tail") == 0
+  mp3 = tts.polish_mp3(tts._pcm_to_mp3(dirty))
+  assert edge_noise_ms(_decode(mp3), "tail") == 0
 
 
 def test_the_padding_around_the_speech_is_true_silence_never_leftover_noise():
@@ -351,6 +360,44 @@ def test_a_short_voiced_last_word_after_a_pause_is_kept():
   assert (r[-40:] >= 0.5 * 3200).sum() >= 10    # the final vowel (~170 ms) is still at the end
 
 
+def gliding_word(ms=190, f0_start=130, f0_end=210, rms=3300):
+  """A short real word: pitch glides and the loudness is modulated (syllable-like), as in natural speech."""
+  n = int(RATE * ms / 1000)
+  t = np.arange(n) / RATE
+  f0 = np.linspace(f0_start, f0_end, n)
+  phase = 2 * np.pi * np.cumsum(f0) / RATE
+  x = sum(np.sin(k * phase + 0.3 * k) / k for k in range(1, 18))
+  env = np.minimum(1, np.minimum(np.arange(n) / (RATE * 0.012), (n - np.arange(n)) / (RATE * 0.025)))
+  env = env * (0.65 + 0.35 * np.sin(2 * np.pi * 9 * t) ** 2)
+  return _scale(x * env, rms)
+
+
+def test_a_short_gliding_word_alone_after_a_pause_is_kept_at_the_end():
+  x = np.concatenate([sentence(), hiss(300), gliding_word(), hiss(250)])
+  out, report = ac.clean_pcm(pcm(x), RATE)
+  assert report.burst_tail_ms == 0
+  r = ac._frame_rms(samples(out), RATE // 100)
+  assert (r[-45:] >= 0.4 * 3300).sum() >= 12      # the whole word is still there
+
+
+def test_a_short_gliding_word_alone_before_the_first_sentence_is_kept():
+  x = np.concatenate([hiss(200), gliding_word(), hiss(300), sentence()])
+  out, report = ac.clean_pcm(pcm(x), RATE)
+  assert report.burst_head_ms == 0
+  r = ac._frame_rms(samples(out), RATE // 100)
+  assert (r[:80] >= 0.4 * 3300).sum() >= 12
+
+
+def test_a_gliding_word_then_the_burst_keeps_the_word_and_drops_the_burst():
+  x = np.concatenate([sentence(), hiss(300), gliding_word(), gemini_ending()])
+  out, report = ac.clean_pcm(pcm(x), RATE)
+  assert report.burst_tail_ms >= 40
+  y = samples(out)
+  assert _after_last_word_max(y, rms(sentence())) < 0.25 * rms(sentence())
+  r = ac._frame_rms(y, RATE // 100)
+  assert (r[-60:] >= 0.4 * 3300).sum() >= 12
+
+
 def test_a_short_voiced_last_word_followed_by_the_burst_keeps_the_word():
   x = np.concatenate([sentence(), hiss(250), vowel(170, f0=180, rms=3200), gemini_ending()])
   out, report = ac.clean_pcm(pcm(x), RATE)
@@ -370,3 +417,50 @@ def test_pronunciation_guide_fallback_uses_the_cleaned_gemini_path(monkeypatch):
   monkeypatch.setattr(tts, "synthesize_gemini", fake_synth)
   assert gemini_service.GeminiService.generate_tts("bonjour", "fr") == (b"ID3mp3", "audio/mpeg")
   assert calls and calls[0][0] == "bonjour"
+
+
+# ------------- every Gemini path ends clean: single output, dialogue turn (polish=False), joined long recording -------------
+
+def _burst_frame_indices(y):
+  frame = RATE // 100
+  r = ac._frame_rms(y, frame)
+  ref = ac._speech_level(r)
+  return [i for i in range(len(r)) if ac._is_burst_frame(y, i, frame, r, ref, RATE)]
+
+
+def _gemini_dirty():
+  return pcm(np.concatenate([sentence(), gemini_ending()]))
+
+
+def test_gemini_output_with_the_measured_ending_is_clean_in_the_mp3(monkeypatch):
+  _fake_gemini(monkeypatch, _gemini_dirty())
+  y = _decode(tts.synthesize("Bonjour", "fr-FR-male-1")["data"])
+  assert _burst_frame_indices(y) == []
+
+
+def test_a_dialogue_turn_made_without_the_final_polish_is_clean_too(monkeypatch):
+  """Dialogue turns are made with polish=False and mixed later: the PCM cleaner alone must leave them clean."""
+  _fake_gemini(monkeypatch, _gemini_dirty())
+  result = tts.synthesize_gemini("Bonjour Sophie", "fr-FR-female-1", polish=False)
+  assert result["extension"] == "mp3"
+  assert _burst_frame_indices(_decode(result["data"])) == []
+
+
+def test_every_piece_of_a_long_recording_ends_clean_after_the_pieces_are_joined(monkeypatch):
+  _fake_gemini(monkeypatch, _gemini_dirty())
+  monkeypatch.setattr(tts, "TTS_CHUNK_CHARS", 400)
+  text = " ".join(f"Phrase numéro {i} du texte long qui doit être découpé en plusieurs morceaux." for i in range(24))
+  assert len(tts.split_for_speech(text, 400)) >= 3
+  result = tts.synthesize_long(text, "fr-FR-male-1")
+  y = _decode(result["data"])
+  assert _burst_frame_indices(y) == []                       # no burst at any piece end or at the join
+  frame = RATE // 100
+  assert (ac._frame_rms(y, frame) < 0.02 * ac._speech_level(ac._frame_rms(y, frame))).sum() >= 3 * 10  # pieces do end in silence
+
+
+def test_the_measured_ending_is_removed_without_touching_the_words(monkeypatch):
+  speech = sentence()
+  out, report = ac.clean_pcm(pcm(np.concatenate([speech, gemini_ending()])), RATE)
+  y = samples(out)
+  body = y[RATE // 10: len(speech)]
+  assert abs(20 * np.log10(rms(body) / rms(speech))) < 1.0

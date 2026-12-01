@@ -39,7 +39,7 @@ const EXAM_DURATION_SECONDS: Record<TcfSpeakingTaskType, number> = {
   opinion: 4 * 60 + 30,
 };
 const MAX_EXCHANGES = 5;
-const MAX_RECORDED_TURNS = 8;
+const MAX_RECORDED_TURNS = 6;
 
 type ConvState = "idle" | "listening" | "processing" | "speaking";
 
@@ -286,7 +286,9 @@ export default function SpeakingPage() {
     setConvState("processing");
     // Snapshot history now before resetAfterEvaluation wipes it.
     const historySnapshot = [...historyRef.current];
-    runPronunciation([...recordedTurnsRef.current]);
+    const turnsSnapshot = [...recordedTurnsRef.current];
+    setPronunciation(null);
+    setPronunciationError("");
     setTimerActive(false);
     let modelAnswer = "";
     let gotScores = false;
@@ -306,6 +308,8 @@ export default function SpeakingPage() {
       );
       if (!gotScores) throw new Error("The evaluation could not be completed. Please try again.");
       resetAfterEvaluation();
+      // One heavy request at a time: the pronunciation analysis starts only once the evaluation has finished.
+      runPronunciation(turnsSnapshot);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to evaluate speaking.");
     } finally {

@@ -107,17 +107,33 @@ def _voicing(win: np.ndarray, rate: int) -> float:
 
 
 def _is_burst_frame(x: np.ndarray, i: int, frame: int, rms: np.ndarray, ref: float, rate: int) -> bool:
+  block = x[i * frame:(i + 1) * frame]
+  # A full-scale burst (the click at the end of some TTS MP3s) sits on the rails.
+  # Ordinary speech, even when loud, only touches the rail at the peaks of a vowel.
+  if len(block) and float(np.mean(np.abs(block) >= 30000)) >= 0.08:
+    return True
   if rms[i] < TAIL_LOUD_FRACTION * ref:
     return False
   win = _window(x, i * frame + frame // 2, int(rate * 0.040))
   return _voicing(win, rate) < VOICED_MAX and _flatness(win, rate) > FLATNESS_MIN
 
 
-def _region_voiced(x: np.ndarray, lo: int, hi: int, frame: int, rate: int) -> bool:
-  """True when the frames [lo, hi) carry a pitch (a vowel): such an event is a real word and is kept."""
-  centre = (lo + hi) * frame // 2
-  length = max((hi - lo) * frame, int(rate * 0.040))
-  return _voicing(_window(x, centre, length), rate) >= VOICED_MAX
+BURST_MIN_LEVEL = 0.4        # an isolated event must reach this fraction of the speech level to count as a burst
+BURST_NOISY_SHARE = 0.7      # and this share of its frames must be noise (flat spectrum, no pitch) or on the rails
+
+
+def _region_is_burst(x: np.ndarray, rms: np.ndarray, lo: int, hi: int, frame: int, rate: int, ref: float) -> bool:
+  """
+  True when the frames [lo, hi) are a burst: loud, and noise-like in most frames. Every frame is judged on its own
+  40 ms window, so a short real word (a pitched syllable, however its formants move) is never mistaken for noise.
+  """
+  if hi <= lo or float(np.max(rms[lo:hi])) < BURST_MIN_LEVEL * ref:
+    return False
+  noisy = 0
+  for i in range(lo, hi):
+    if _is_burst_frame(x, i, frame, rms, ref, rate):
+      noisy += 1
+  return noisy >= BURST_NOISY_SHARE * (hi - lo)
 
 
 def _drop_isolated_edge_events(x: np.ndarray, rms: np.ndarray, start: int, end: int, frame: int, rate: int,
@@ -144,7 +160,7 @@ def _drop_isolated_edge_events(x: np.ndarray, rms: np.ndarray, start: int, end: 
       event, gap = e - s_, s_ - g
       if not (0 < event <= max_len and gap >= min_gap and g > start):
         break
-      if _region_voiced(x, s_, e, frame, rate):
+      if not _region_is_burst(x, rms, s_, e, frame, rate, ref):
         break
       end = s_
       removed_ms += event * FRAME_MS
@@ -161,7 +177,7 @@ def _drop_isolated_edge_events(x: np.ndarray, rms: np.ndarray, start: int, end: 
       event, gap = e - s_, g - e
       if not (0 < event <= max_len and gap >= min_gap and g < end):
         break
-      if _region_voiced(x, s_, e, frame, rate):
+      if not _region_is_burst(x, rms, s_, e, frame, rate, ref):
         break
       start = e
       removed_ms += event * FRAME_MS

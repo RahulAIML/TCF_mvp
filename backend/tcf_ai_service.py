@@ -10,20 +10,27 @@ Standalone AI service for the TCF Canada exam platform.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import random
 import re
 import threading
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Tuple
 
 from dotenv import load_dotenv
 from google import genai as genai_client
 from google.genai import types
 
-from pregen_pool import PregenPool
+import answer_balance
+import content_bank
+import content_dedupe as dedupe
+import topic_bank
+from content_bank import DurablePool
+from learner import active_learner
 from schemas import TcfExamQuestion, ListeningQuestionResponse
 
 load_dotenv()
@@ -53,7 +60,11 @@ def _gemini_client() -> "genai_client.Client":
     if not API_KEY:
         raise RuntimeError("Missing API key. Set GEMINI_API_KEY in backend/.env.")
     if _shared_client is None:
-        _shared_client = genai_client.Client(api_key=API_KEY)
+        timeout_ms = int(os.getenv("GEMINI_TIMEOUT_MS", "120000"))
+        _shared_client = genai_client.Client(
+            api_key=API_KEY,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
     return _shared_client
 
 
@@ -63,18 +74,54 @@ def _gen_config(**kwargs: Any) -> "types.GenerateContentConfig":
     return types.GenerateContentConfig(**kwargs)
 
 
+# At most this many model calls run at once. A burst (several students, or one page asking for many things)
+# waits its turn instead of everything running together, timing out and being retried on top of itself.
+_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "2"))))
+_LLM_QUEUE_WAIT_SECONDS = float(os.getenv("LLM_QUEUE_WAIT_SECONDS", "90"))
+
+
+class _LlmSlot:
+    def __enter__(self) -> None:
+        import memory_guard
+        if memory_guard.should_refuse():
+            raise RuntimeError("The AI service is busy right now. Please try again in a moment.")
+        if not _LLM_SLOTS.acquire(timeout=_LLM_QUEUE_WAIT_SECONDS):
+            raise RuntimeError("The AI service is busy right now. Please try again in a moment.")
+
+    def __exit__(self, *exc: Any) -> None:
+        _LLM_SLOTS.release()
+
+
+def _gated_stream(chunks: Any) -> Any:
+    """Hold a slot for as long as a streamed answer is being read."""
+    with _LlmSlot():
+        yield from chunks
+
+
 def _gemini_generate(contents: Any, stream: bool = False, **config_kwargs: Any) -> Any:
-    """generate_content with the shared client; drops thinking_config once if the model rejects it."""
-    global _thinking_enabled
-    method = _gemini_client().models.generate_content_stream if stream else _gemini_client().models.generate_content
-    try:
-        return method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs))
-    except Exception as error:
-        if _thinking_enabled and "think" in str(error).lower():
-            logging.getLogger(__name__).warning("Model rejected thinking_config (%s); disabling it.", error)
-            _thinking_enabled = False
-            return method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs))
-        raise
+    """generate_content with the shared client; drops thinking_config once if the model rejects it.
+
+    Timeouts, 429s and 5xx are retried. A request the model rejects for content is not.
+    """
+    import resilience
+
+    def once() -> Any:
+        global _thinking_enabled
+        method = _gemini_client().models.generate_content_stream if stream else _gemini_client().models.generate_content
+        if stream:
+            return _gated_stream(method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs)))
+        # The slot is taken per attempt, so a retry goes to the back of the line instead of hogging it.
+        with _LlmSlot():
+            try:
+                return method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs))
+            except Exception as error:
+                if _thinking_enabled and "think" in str(error).lower():
+                    logging.getLogger(__name__).warning("Model rejected thinking_config (%s); disabling it.", error)
+                    _thinking_enabled = False
+                    return method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs))
+                raise
+
+    return resilience.retry(once, attempts=4, base=0.4, cap=8.0)
 
 # ── Shared scenario pools (reused for variety) ──────────────────────────────
 
@@ -110,24 +157,27 @@ SCENARIO_CONTEXTS = [
 ]
 
 # Real examiner names used to avoid AI generating "[placeholder]" names
-TCF_EXAMINER_NAMES = [
-    ("Marie Dupont", "examinatrice"),
-    ("Sophie Martin", "examinatrice"),
-    ("Claire Lefebvre", "examinatrice"),
-    ("Isabelle Moreau", "examinatrice"),
-    ("Nathalie Petit", "examinatrice"),
-    ("Jean-Pierre Bernard", "examinateur"),
-    ("Thomas Rousseau", "examinateur"),
-    ("Michel Laurent", "examinateur"),
-]
+TCF_EXAMINER_NAMES = list(topic_bank.EXAMINERS)
 
 def _pick_examiner(session_id: str | None) -> tuple[str, str]:
-    """Return (name, title) deterministic per session, random otherwise."""
-    import hashlib
-    if session_id:
-        idx = int(hashlib.md5(session_id.encode()).hexdigest(), 16) % len(TCF_EXAMINER_NAMES)
-        return TCF_EXAMINER_NAMES[idx]
-    return random.choice(TCF_EXAMINER_NAMES)
+    """A name from the large pool. The same learner does not draw a name they just heard."""
+    avoid: list[str] = []
+    try:
+        from learner import current_learner
+        who = current_learner()
+        if who:
+            avoid = content_bank.recent_labels(who, "speaking_examiner", 12)
+    except Exception:
+        avoid = []
+    name, title = topic_bank.pick_examiner(avoid)
+    try:
+        from learner import current_learner
+        who = current_learner()
+        if who:
+            content_bank.remember(who, "speaking_examiner", dedupe.fingerprint(name), None, label=name)
+    except Exception:
+        pass
+    return name, title
 
 
 # TCF Canada expression orale, 3 tasks:
@@ -280,7 +330,7 @@ def _generate_tts_audio(script: str, question_number: int, session_id: str | Non
                 },
                 timeout=(5, 40),
             )
-            data = response.content
+            data = tts_service.polish_mp3(response.content)
         except Exception as error:
             logger.warning("ElevenLabs TTS failed: %s. Falling back to Gemini TTS.", error)
             result = tts_service.synthesize_gemini(script, "fr-FR-female-1")
@@ -289,10 +339,10 @@ def _generate_tts_audio(script: str, question_number: int, session_id: str | Non
         result = tts_service.synthesize_gemini(script, "fr-FR-female-1")
         data, ext = result["data"], result["extension"]
 
+    import audio_store
     file_name = f"tcf_audio_{question_number}_{session_id or 'global'}_{uuid.uuid4().hex[:8]}.{ext}"
-    with open(os.path.join(AUDIO_STORAGE_PATH, file_name), "wb") as audio_file:
-        audio_file.write(data)
-    return f"/audio/{file_name}"
+    mime = "audio/wav" if ext == "wav" else "audio/mpeg"
+    return audio_store.save(file_name, data, mime)
 
 
 def _freshness_token() -> str:
@@ -510,25 +560,38 @@ def _split_feedback(value: Any) -> list[str]:
 
 def _pick_writing_themes(count: int = 3) -> list[str]:
     with _writing_lock:
-        fresh = [t for t in WRITING_THEMES if t not in _writing_recent_themes]
-        if len(fresh) < count:
-            fresh = list(WRITING_THEMES)
-        chosen = random.sample(fresh, count)
+        recent = list(_writing_recent_themes)
+    try:
+        user_recent = content_bank.recent_labels(active_learner(), "writing_theme", 40)
+    except Exception:
+        user_recent = []
+    chosen = topic_bank.pick_writing_themes(count, list(recent) + user_recent)
+    with _writing_lock:
         _writing_recent_themes.extend(chosen)
+    from learner import current_learner
+    who = current_learner()
+    if who:
+        for theme in chosen:
+            content_bank.remember(who, "writing_theme", dedupe.fingerprint(theme), None, label=theme[:240])
     return chosen
 
 
 def _writing_tasks_prompt(themes: list[str]) -> str:
+    import variety
+    from learner import current_learner
+    who = current_learner()
+    form1 = variety.choose("writing_task1", variety.WRITING_TASK1_FORMS, who)
+    form2 = variety.choose("writing_task2", variety.WRITING_TASK2_FORMS, who)
     return f"""Tu es concepteur officiel d'épreuves d'expression écrite du TCF Canada (France Éducation international).
 Rédige UNE série complète de trois tâches, en français, au format officiel. Contexte canadien bienvenu.
 
 Thèmes imposés (un par tâche, dans cet ordre) : 1) {themes[0]} ; 2) {themes[1]} ; 3) {themes[2]}.
 
 Format officiel à respecter :
-- Tâche 1 (60 à 120 mots) : rédiger un MESSAGE (courriel, mot, invitation…) adressé à un ou plusieurs destinataires
+- Tâche 1 (60 à 120 mots) : rédiger {form1} adressé à un ou plusieurs destinataires
   nommés, pour décrire, raconter ou expliquer quelque chose. La consigne précise le destinataire et 2 ou 3 éléments
   à inclure.
-- Tâche 2 (120 à 150 mots) : rédiger un ARTICLE, un COURRIER ou une NOTE pour un lecteur précis (journal local,
+- Tâche 2 (120 à 150 mots) : rédiger {form2} pour un lecteur précis (journal local,
   blogue, association…) qui rend compte d'un événement ou d'une expérience ET donne une opinion argumentée.
 - Tâche 3 (120 à 180 mots) : deux courts documents (60 à 90 mots chacun) présentent deux points de vue OPPOSÉS sur
   le thème. La consigne demande : comparer les deux points de vue (40 à 60 mots), puis donner son opinion
@@ -538,6 +601,7 @@ Format officiel à respecter :
 Règles :
 - Consignes naturelles et réalistes, vouvoiement du candidat, nombre de mots indiqué dans chaque consigne.
 - Pas de jargon, situations de la vie courante, professionnelle ou citoyenne.
+- Au Canada, les prix sont en dollars canadiens, jamais en francs.
 - Sortie : JSON valide uniquement, sans Markdown :
 {{
   "task1_prompt": "...",
@@ -574,34 +638,87 @@ def _generate_writing_task_set() -> dict[str, str]:
     raise RuntimeError(f"Writing task generation failed: {last_error}") from last_error
 
 
-_writing_task_pool: PregenPool[dict[str, str]] = PregenPool(
+def _writing_fingerprint(tasks: dict[str, str]) -> str:
+    return dedupe.fingerprint("\n".join(tasks.get(key, "") for key in ("task1_prompt", "task2_prompt", "task3_prompt")))
+
+
+_writing_task_pool = DurablePool(
     "writing_tasks",
     lambda _key: _generate_writing_task_set(),
     target=int(os.getenv("PREGEN_WRITING_TARGET", "5")),
     warm_keys=("all",),
+    module="writing",
+    fingerprint_of=_writing_fingerprint,
+    simhash_of=lambda tasks: dedupe.simhash_of("\n".join(tasks.values())),
 )
+
+
+_WRITING_SESSIONS_MAX = 300
 
 
 def _writing_session_served(session_id: str | None) -> deque[str]:
     with _writing_lock:
-        return _writing_served_by_session.setdefault(session_id or "__anon__", deque(maxlen=200))
+        key = session_id or "__anon__"
+        served = _writing_served_by_session.get(key)
+        if served is None:
+            served = _writing_served_by_session[key] = deque(maxlen=200)
+        else:
+            _writing_served_by_session[key] = _writing_served_by_session.pop(key)  # most recently used last
+        while len(_writing_served_by_session) > _WRITING_SESSIONS_MAX:
+            _writing_served_by_session.pop(next(iter(_writing_served_by_session)))
+        return served
+
+
+def _remember_writing(learner: str, tasks: dict[str, str]) -> None:
+    content_bank.remember(learner, "writing", _writing_fingerprint(tasks), dedupe.simhash_of("\n".join(tasks.values())))
+    for value in tasks.values():
+        if _substantial(value):
+            content_bank.remember(learner, "writing_task", dedupe.fingerprint(value), dedupe.simhash_of(value), label=value[:240])
+
+
+def _substantial(text: str) -> bool:
+    return len(dedupe.normalize_text(text).split()) >= 12
+
+
+def _writing_blocked(learner: str, served: deque[str], tasks: dict[str, str]) -> bool:
+    key = _writing_fingerprint(tasks)
+    if key in served or content_bank.is_seen(learner, "writing", key, dedupe.simhash_of("\n".join(tasks.values()))):
+        return True
+    for value in tasks.values():
+        if _substantial(value) and content_bank.is_seen(
+            learner, "writing_task", dedupe.fingerprint(value), dedupe.simhash_of(value)
+        ):
+            return True
+    return False
 
 
 def generate_tcf_writing_tasks(session_id: str | None = None) -> dict[str, str]:
-    """Serve a ready task set from the pre-generated pool (instant); generate one live only if the pool is empty."""
+    """Serve a ready task set from the durable pool, or generate one. A learner never receives a prompt twice."""
+    learner = active_learner(session_id)
     served = _writing_session_served(session_id)
     for _ in range(5):
         tasks = _writing_task_pool.take("all")
         if tasks is None:
             break
-        key = _fingerprint("".join(tasks.values()))
-        if key in served:
+        if _writing_blocked(learner, served, tasks):
             continue
-        served.append(key)
+        served.append(_writing_fingerprint(tasks))
+        _remember_writing(learner, tasks)
         return tasks
-    tasks = _generate_writing_task_set()
-    served.append(_fingerprint("".join(tasks.values())))
-    return tasks
+    last_error: Exception | None = None
+    for _ in range(3):
+        try:
+            tasks = _generate_writing_task_set()
+        except Exception as error:
+            last_error = error
+            continue
+        if _writing_blocked(learner, served, tasks):
+            last_error = RuntimeError("writing prompts already served")
+            continue
+        served.append(_writing_fingerprint(tasks))
+        _remember_writing(learner, tasks)
+        return tasks
+    raise RuntimeError(f"No new writing tasks: {last_error}")
 
 
 def assist_tcf_writing(
@@ -691,7 +808,6 @@ def stream_assist_tcf_writing(
 
 
 # Evaluation is streamed in a line format so scores appear first and feedback fills in progressively.
-_LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"]
 _EVAL_SCORE_KEYS = {
     "structure": "STRUCTURE",
     "grammar": "GRAMMAIRE",
@@ -736,6 +852,8 @@ Règles d'honnêteté :
 - Moins de {spec['min_words']} mots : STRUCTURE au maximum 5.
 - Chaque point à améliorer cite un extrait précis du texte et propose une correction.
 - Le NIVEAU global est cohérent avec la moyenne des quatre notes.
+- Stabilité : applique le barème de façon mécanique. Deux copies identiques reçoivent exactement les mêmes quatre notes.
+  N'arrondis pas à la hausse et ne change pas une note d'une correction à l'autre.
 
 Réponds EXACTEMENT dans ce format, en français, sans Markdown, sans LaTeX, sans rien avant ni après :
 NIVEAU: <A1|A2|B1|B2|C1|C2>
@@ -750,6 +868,9 @@ VERSION AMELIOREE:
 """
 
 
+# Overall CEFR level is computed only from the four criterion scores (average out of 10), never taken from
+# the model's own label, so the same scores always give the same level:
+#   < 3 → A1 · 3–4.99 → A2 · 5–6.99 → B1 · 7–8.49 → B2 · 8.5–9.49 → C1 · ≥ 9.5 → C2
 def _level_from_average(average: float) -> str:
     if average < 3:
         return "A1"
@@ -764,8 +885,48 @@ def _level_from_average(average: float) -> str:
     return "C2"
 
 
+def _evaluation_from_json(payload: dict) -> dict[str, Any] | None:
+    scores = {
+        "structure": payload.get("structure"),
+        "grammar": payload.get("grammaire", payload.get("grammar")),
+        "coherence": payload.get("coherence"),
+        "vocab": payload.get("vocabulaire", payload.get("vocab")),
+    }
+    parsed_scores: dict[str, int | None] = {}
+    for key, value in scores.items():
+        if value is None or value == "":
+            parsed_scores[key] = None
+            continue
+        try:
+            parsed_scores[key] = max(0, min(10, round(float(value))))
+        except (TypeError, ValueError):
+            parsed_scores[key] = None
+    level = str(payload.get("niveau") or payload.get("level") or "").strip().upper()
+    if level not in _LEVELS:
+        level = None
+    feedback = payload.get("feedback") or payload.get("points") or []
+    return {
+        "level": level,
+        "scores": parsed_scores,
+        "feedback": _split_feedback(feedback),
+        "improved_version": str(payload.get("improved_version") or payload.get("version_amelioree") or "").strip(),
+        "complete": level is not None and all(v is not None for v in parsed_scores.values()),
+    }
+
+
 def parse_writing_evaluation_text(text: str) -> dict[str, Any]:
-    """Parse the streamed line format. Missing parts are None/empty; `complete` tells if all scores were found."""
+    """Parse the streamed line format, or a JSON object. `complete` tells if all scores were found."""
+    stripped = (text or "").strip()
+    if stripped.startswith("{"):
+        import json
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            parsed = _evaluation_from_json(payload)
+            if parsed and parsed["complete"]:
+                return parsed
     level: str | None = None
     scores: dict[str, int | None] = {key: None for key in _EVAL_SCORE_KEYS}
     feedback_lines: list[str] = []
@@ -807,7 +968,8 @@ def parse_writing_evaluation_text(text: str) -> dict[str, Any]:
         "scores": scores,
         "feedback": _split_feedback("\n".join(feedback_lines)),
         "improved_version": "\n".join(improved_lines).strip(),
-        "complete": level is not None and all(v is not None for v in scores.values()),
+        # The level is computed from the scores, so only the four scores are required.
+        "complete": all(v is not None for v in scores.values()),
     }
 
 
@@ -828,12 +990,7 @@ def _apply_writing_guards(result: dict[str, Any], task_type: str, response_text:
         scores = {key: min(value, 4) for key, value in scores.items()}
     elif words < spec["min_words"]:
         scores["structure"] = min(scores["structure"], 5)
-    average = sum(scores.values()) / len(scores)
-    computed = _level_from_average(average)
-    level = result.get("level")
-    # Never above what the scores justify; a slightly stricter model judgement (one band lower) is kept.
-    if level not in _LEVELS or not (0 <= _LEVELS.index(computed) - _LEVELS.index(level) <= 1):
-        level = computed
+    level = _level_from_average(sum(scores.values()) / len(scores))
     feedback = [str(item) for item in result.get("feedback") or []]
     if words < spec["min_words"]:
         feedback.insert(0, f"Longueur insuffisante : {words} mots pour {spec['min_words']} à {spec['max_words']} attendus.")
@@ -847,32 +1004,82 @@ def _apply_writing_guards(result: dict[str, Any], task_type: str, response_text:
     }
 
 
+_EVAL_SEED = 1729
+_WRITING_EVAL_TEMPERATURE = float(os.getenv("WRITING_EVAL_TEMPERATURE", "0"))
+
+
 def stream_writing_evaluation_tokens(task_type: str, prompt_text: str, response_text: str):
+    """
+    Streams the evaluation text. The same submission always gets the same evaluation: an identical
+    (task, prompt, text) replays the cached result; otherwise sampling is deterministic (temperature 0, fixed seed).
+    """
     if not response_text.strip():
         return
+    cached = content_bank.get_writing_eval(content_bank.writing_eval_key(task_type, prompt_text, response_text))
+    if cached and cached.get("raw_text"):
+        yield from _without_model_level([cached["raw_text"]])
+        return
     _ensure_api_key()
-    for chunk in _gemini_generate(
-        _writing_eval_prompt(task_type, prompt_text, response_text), stream=True, temperature=0.2
-    ):
-        token = getattr(chunk, "text", None)
-        if token:
-            yield token
+    chunks = _gemini_generate(
+        _writing_eval_prompt(task_type, prompt_text, response_text),
+        stream=True,
+        temperature=_WRITING_EVAL_TEMPERATURE,
+        seed=_EVAL_SEED,
+    )
+    yield from _without_model_level(getattr(chunk, "text", None) or "" for chunk in chunks)
+
+
+_MODEL_LEVEL_LINE = re.compile(r"^\s*NIVEAU\s*:", re.IGNORECASE)
+
+
+def _without_model_level(tokens):
+    """Line-buffered pass-through that drops the model's own NIVEAU line: the level shown is always the one
+    computed from the scores, so the student never sees one level while streaming and another at the end."""
+    pending = ""
+    for token in tokens:
+        pending += token
+        while "\n" in pending:
+            line, pending = pending.split("\n", 1)
+            if not _MODEL_LEVEL_LINE.match(line):
+                yield line + "\n"
+    if pending and not _MODEL_LEVEL_LINE.match(pending):
+        yield pending
 
 
 def finalize_writing_evaluation(
     streamed_text: str, task_type: str, prompt_text: str, response_text: str
 ) -> dict[str, object]:
-    """Normalize the streamed evaluation; one non-streamed retry if the stream was malformed."""
+    """Normalize the streamed evaluation; one non-streamed retry if the stream was malformed.
+
+    The first successful score for a given task, prompt and response is stored and reused, so a
+    second correction of the same text cannot drift from B1 to B2.
+    """
     if not response_text.strip():
         return _empty_writing_evaluation()
+    cache_key = content_bank.writing_eval_key(task_type, prompt_text, response_text)
+    cached = content_bank.get_writing_eval(cache_key)
+    if cached and cached.get("result"):
+        return cached["result"]
     parsed = parse_writing_evaluation_text(streamed_text)
+    raw_text = streamed_text
     if not parsed["complete"]:
-        retry_text = _generate_text(_writing_eval_prompt(task_type, prompt_text, response_text), temperature=0.1)
-        retry = parse_writing_evaluation_text(retry_text)
+        raw_text = _gemini_text_deterministic(_writing_eval_prompt(task_type, prompt_text, response_text))
+        retry = parse_writing_evaluation_text(raw_text)
         if not retry["complete"]:
             raise RuntimeError("Writing evaluation could not be parsed.")
         parsed = retry
-    return _apply_writing_guards(parsed, task_type, response_text)
+    result = _apply_writing_guards(parsed, task_type, response_text)
+    content_bank.put_writing_eval(cache_key, raw_text, result)
+    return result
+
+
+def _gemini_text_deterministic(prompt: str) -> str:
+    _ensure_api_key()
+    response = _gemini_generate(prompt, temperature=_WRITING_EVAL_TEMPERATURE, seed=_EVAL_SEED)
+    text = getattr(response, "text", None)
+    if not text:
+        raise RuntimeError("Gemini returned an empty response.")
+    return str(text).strip()
 
 
 def evaluate_tcf_writing_task(
@@ -985,9 +1192,43 @@ def _role_for_card(card: str | None) -> dict | None:
     return None
 
 
+_GENERIC_ROLE = "la personne que le candidat rencontre dans cette situation"
+# Work for any place: used only when the model's own greeting would narrate the situation or is unavailable.
+GENERIC_ROLE_GREETINGS = (
+    "Bonjour ! Qu'est-ce que je peux faire pour vous ?",
+    "Bonjour, je vous écoute.",
+    "Bonjour, bienvenue ! En quoi puis-je vous aider ?",
+    "Bonjour ! Vous avez une question ?",
+)
+# topic_bank writes Task 2 topics as "À <ville>, vous êtes dans <lieu>. L'examinateur joue <rôle> : <consigne>".
+_ROLE_TOPIC_RE = re.compile(r"^(?P<where>.+?)\.\s*L'examinateur joue\s+(?P<partner>.+?)\s*:\s*(?P<ask>.+)$", re.S)
+
+
+def role_play_card_and_role(topic: str, role: str | None = None) -> tuple[str, str]:
+    """
+    (card the candidate reads, character the examiner plays) for any Task 2 topic: a curated scenario, a card the
+    model wrote, or a topic_bank string. The candidate's card never says that the examiner "plays" someone.
+    """
+    topic = (topic or "").strip()
+    curated = _role_for_card(topic)
+    if curated:
+        return curated["card"], role or curated["role"]
+    match = _ROLE_TOPIC_RE.match(topic)
+    if match:
+        partner = match.group("partner").strip()
+        ask = match.group("ask").strip().rstrip(".")
+        ask = ask[:1].upper() + ask[1:]
+        return f"{match.group('where').strip()}. Vous parlez avec {partner}. {ask}.", role or partner
+    return topic, role or _GENERIC_ROLE
+
+
 def scenario_card_for(task_type: str, topic: str | None) -> str | None:
     """What the candidate reads on screen: the situation for Task 2, the debate question for Task 3."""
-    if task_type in ("role_play", "opinion") and topic:
+    if not topic:
+        return None
+    if task_type == "role_play":
+        return role_play_card_and_role(topic)[0]
+    if task_type == "opinion":
         return topic
     return None
 
@@ -1012,19 +1253,16 @@ def _build_speaking_prompt(
     examiner_role: str | None = None,
 ) -> tuple[str, str, str, str | None]:
     """Return (prompt, chosen_topic, examiner_name, examiner_role) for the examiner's next turn."""
-    topics = _SPEAKING_TOPIC_LISTS.get(task_type, TCF_OPINION_TOPICS)
+    chosen_topic = session_topic if session_topic else topic_bank.speaking_topic(task_type)
     task_brief = _SPEAKING_TASK_BRIEFS.get(task_type, _SPEAKING_TASK_BRIEFS["opinion"])
     name, title = _resolve_examiner(examiner_name, session_id)
 
     curated_role: dict | None = None
     if task_type == "role_play":
-        curated_role = _role_for_card(session_topic) if session_topic else random.choice(TCF_ROLE_PLAYS)
-        chosen_topic = session_topic or curated_role["card"]
-        role = examiner_role or (curated_role["role"] if curated_role else None) or \
-            "la personne que le candidat rencontre dans cette situation"
+        card, role = role_play_card_and_role(chosen_topic, examiner_role)
+        curated_role = _role_for_card(chosen_topic)
     else:
-        chosen_topic = session_topic if session_topic else random.choice(topics)
-        role = None
+        card, role = chosen_topic, None
 
     is_start = message == "__START__"
     message_text = "" if is_start else message
@@ -1064,7 +1302,7 @@ def _build_speaking_prompt(
             )
         prompt = f"""Pour cette tâche tu joues : {role}.
 {task_brief}
-Situation lue par le candidat (ne la récite pas) : {chosen_topic}
+Situation lue par le candidat (ne la récite pas) : {card}
 {exam_instruction}
 {hint_instruction}
 
@@ -1163,6 +1401,8 @@ def generate_tcf_speaking_reply(
         message, history, task_type, mode, hints, session_id, session_topic, examiner_name, examiner_role
     )
     reply_text = _trim_speaking_reply(_generate_text(prompt, temperature=0.75))
+    if task_type == "role_play" and message == "__START__" and not role_play_opening_is_in_character(reply_text):
+        reply_text = random.choice(GENERIC_ROLE_GREETINGS)
     return {
         "reply": reply_text,
         "audio_url": speaking_reply_audio(reply_text, session_id),
@@ -1204,19 +1444,32 @@ def generate_tcf_speaking_opening(task_type: str, avoid_topics: list[str] | None
     A fresh session opening for the pre-generation pool: new topic + examiner's first line + audio,
     in one Gemini call. Task 2 returns a scenario card for the candidate and an in-character greeting.
     """
-    name, title = random.choice(TCF_EXAMINER_NAMES)
+    name, title = _pick_examiner(None)
     brief = _SPEAKING_TASK_BRIEFS.get(task_type, _SPEAKING_TASK_BRIEFS["opinion"])
-    examples = "\n".join(f"- {t}" for t in _SPEAKING_TOPIC_LISTS.get(task_type, TCF_OPINION_TOPICS)[:4])
+    import variety
+    from learner import current_learner
+    situation = variety.choose(
+        f"speaking:{task_type}",
+        variety.SPEAKING_SITUATIONS.get(task_type, variety.SPEAKING_SITUATIONS["opinion"]),
+        current_learner(),
+    )
+    examples = "\n".join(f"- {topic_bank.speaking_topic(task_type)}" for _ in range(4))
     avoid = ""
     if avoid_topics:
         avoid = "\nSujets déjà utilisés (en choisir un TOUT AUTRE) :\n" + "\n".join(f"- {t[:140]}" for t in avoid_topics[-25:])
 
     if task_type == "role_play":
-        greetings = "\n".join(f"- {r['greeting']}" for r in TCF_ROLE_PLAYS[:4])
+        samples = random.sample(TCF_ROLE_PLAYS, 4)
+        greetings = "\n".join(f"- {r['greeting']}" for r in samples)
+        card_examples = "\n".join(f"- {r['card']}" for r in samples[:2])
+        card_examples += "\n" + "\n".join(
+            f"- {role_play_card_and_role(topic_bank.speaking_topic(task_type))[0]}" for _ in range(2)
+        )
         prompt = f"""{brief}
 
 Crée une NOUVELLE situation de Tâche 2 réaliste (vie courante au Canada, niveau B1-B2), dans le style de ces fiches :
-{examples}{avoid}
+{card_examples}{avoid}
+Lieu à privilégier cette fois : {situation}.
 
 Réponds en JSON :
 {{
@@ -1234,6 +1487,7 @@ Règles pour "opening" : tu ne te présentes PAS comme examinateur, tu ne décri
         opening = _trim_speaking_reply(str(payload.get("opening", "")))
         if len(card) < 40 or len(role) < 4 or len(opening) < 10 or "[" in opening:
             raise RuntimeError("Speaking opening generation returned unusable content.")
+        card = role_play_card_and_role(card, role)[0]
         if not role_play_opening_is_in_character(opening):
             raise RuntimeError("Role-play opening narrated the candidate's situation.")
         topic = card
@@ -1241,7 +1495,8 @@ Règles pour "opening" : tu ne te présentes PAS comme examinateur, tu ne décri
         role = None
         prompt = f"""Tu es {name}, {title} TCF Canada. {brief}
 
-Crée une NOUVELLE situation d'examen réaliste (contexte canadien ou francophone, vie courante, niveau B1-B2),
+Crée une NOUVELLE situation d'examen réaliste (contexte canadien ou francophone, vie courante, niveau B1-B2).
+Forme à privilégier cette fois : {situation}.
 dans le même style que ces exemples :
 {examples}{avoid}
 
@@ -1505,70 +1760,8 @@ def generate_tcf_listening_audio(script: str, question_number: int, session_id: 
     return synthesize_listening_audio(script)
 
 
-_LEARN_EXERCISE_ORDER = ["mcq", "sentence_correction", "writing_task", "speaking_prompt", "writing_task"]
-
-_LEARN_EXERCISES_TEMPLATE = """[
-  {{
-    "type": "mcq",
-    "question": "Question de compréhension {about}",
-    "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
-    "correct_answer": "A, B, C ou D",
-    "explanation": "Pourquoi cette réponse est correcte, en français"
-  }},
-  {{
-    "type": "sentence_correction",
-    "question": "Corrigez cette phrase",
-    "incorrect": "Une phrase avec UNE faute de grammaire ou d'orthographe",
-    "correct_answer": "La phrase corrigée",
-    "explanation": "Explication de la correction, en français"
-  }},
-  {{
-    "type": "writing_task",
-    "question": "Consigne d'écriture courte (3-4 phrases) {about}",
-    "correct_answer": "Exemple de réponse modèle",
-    "explanation": "Ce qui est attendu"
-  }},
-  {{
-    "type": "speaking_prompt",
-    "question": "Consigne orale (1-2 minutes) {about}",
-    "correct_answer": "Points clés attendus",
-    "explanation": "Critères d'évaluation"
-  }},
-  {{
-    "type": "writing_task",
-    "question": "Seconde consigne d'écriture (4-5 phrases), différente de la première",
-    "correct_answer": "Exemple de réponse modèle",
-    "explanation": "Ce qui est attendu"
-  }}
-]"""
-
-_LEARN_RULES = """Règles STRICTES :
-- Exactement 5 exercices dans cet ordre : mcq, sentence_correction, writing_task, speaking_prompt, writing_task.
-- Tout le contenu est en français.
-- Pour le QCM, place la bonne réponse sur la lettre {letter} ; les 3 distracteurs doivent être plausibles.
-- Ne réutilise AUCUNE des questions déjà posées listées ci-dessous, ni une reformulation proche.
-- Sortie : JSON valide uniquement."""
-
-
 def learn_question_fingerprint(question: str) -> str:
     return re.sub(r"[^a-z0-9À-ɏ]", "", (question or "").lower())
-
-
-def _order_learn_exercises(raw_list: list) -> list[Dict[str, Any]]:
-    """Return the 5 exercises in the required type order; [] if the model output is unusable."""
-    by_type: Dict[str, list] = {}
-    for ex in raw_list:
-        if isinstance(ex, dict) and str(ex.get("question", "")).strip():
-            by_type.setdefault(str(ex.get("type", "")), []).append(ex)
-    ordered: list = []
-    used: Dict[str, int] = {}
-    for rtype in _LEARN_EXERCISE_ORDER:
-        bucket = by_type.get(rtype, [])
-        idx = used.get(rtype, 0)
-        if idx < len(bucket):
-            ordered.append(bucket[idx])
-            used[rtype] = idx + 1
-    return ordered if len(ordered) == 5 else [ex for ex in raw_list if isinstance(ex, dict)][:5]
 
 
 def _extract_exercise_list(payload: Any) -> list:
@@ -1631,26 +1824,125 @@ Règles : tout en français ; 3 à 5 points clés ; 3 à 5 mots de vocabulaire a
     }
 
 
-def generate_learn_exercises(text: str, exclude_questions=()) -> list[Dict[str, Any]]:
-    """Second phase of the analysis: 5 exercises grounded in the source text."""
-    prompt = f"""Tu es un tuteur TCF Canada. Génère exactement 5 exercices d'apprentissage basés sur ce texte.
+# ── Exercise generation: one small model call per exercise, all five in parallel ──
+# A single call writing all five exercises took ~20 s; five small calls finish in about the time of one.
 
-Texte :
-{text.strip()}
+def _scrub_learn_exercises(exercises: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    import quality_guard
+    cleaned: list[Dict[str, Any]] = []
+    for exercise in exercises:
+        item = dict(exercise)
+        if item.get("explanation"):
+            item["explanation"] = quality_guard.scrub_letter_citations(str(item["explanation"]))
+        cleaned.append(item)
+    return cleaned
 
-Retourne un JSON : tableau de 5 exercices au format :
-{_LEARN_EXERCISES_TEMPLATE.format(about="sur le texte")}
 
-{_LEARN_RULES.format(letter=random.choice("ABCD"))}
-{_exclusion_block(exclude_questions)}"""
-    exercises = _order_learn_exercises(_extract_exercise_list(_generate_json(prompt, temperature=0.7)))
-    return _drop_repeated(exercises, exclude_questions)
+def _grammar_focus() -> str:
+    import variety
+    from learner import current_learner
+    return variety.choose("grammar", variety.GRAMMAR_FOCI, current_learner())
+
+_LEARN_SLOT_EXECUTOR = ThreadPoolExecutor(max_workers=12, thread_name_prefix="learn-slot")
+
+_LEARN_SLOTS: list[tuple[str, str]] = [
+    ("mcq", "Un QCM de compréhension avec 4 options ; la bonne réponse est sur la lettre {letter} ; "
+            "les 3 distracteurs sont plausibles et s'appuient sur des détails réels."),
+    ("sentence_correction", "Une phrase liée au thème contenant UNE seule faute de grammaire ou d'orthographe "
+                            "(accord, conjugaison, préposition…)."),
+    ("writing_task", "Une consigne d'écriture courte (3 à 4 phrases) qui fait réutiliser les idées du thème."),
+    ("speaking_prompt", "Une consigne orale (1 à 2 minutes) qui demande un avis personnel argumenté."),
+    ("writing_task", "Une consigne d'écriture DIFFÉRENTE de la précédente : un courriel ou un message de 4 à 5 "
+                     "phrases adressé à une personne précise."),
+]
+
+
+def _learn_slot_example(exercise_type: str, letter: str) -> str:
+    examples = {
+        "mcq": {"type": "mcq", "question": "...", "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
+                "correct_answer": letter, "explanation": "..."},
+        "sentence_correction": {"type": "sentence_correction", "question": "Corrigez cette phrase",
+                                "incorrect": "...", "correct_answer": "...", "explanation": "..."},
+        "writing_task": {"type": "writing_task", "question": "...", "correct_answer": "réponse modèle",
+                         "explanation": "ce qui est attendu"},
+        "speaking_prompt": {"type": "speaking_prompt", "question": "...", "correct_answer": "points clés attendus",
+                            "explanation": "critères d'évaluation"},
+    }
+    return json.dumps(examples[exercise_type], ensure_ascii=False)
+
+
+def _valid_slot(exercise_type: str, payload: Any) -> Dict[str, Any] | None:
+    item = payload
+    if isinstance(payload, list):
+        item = next((x for x in payload if isinstance(x, dict)), None)
+    elif isinstance(payload, dict) and not str(payload.get("question", "")).strip():
+        item = next((x for x in _extract_exercise_list(payload) if isinstance(x, dict)), None)
+    if not isinstance(item, dict) or not str(item.get("question", "")).strip():
+        return None
+    item = dict(item)
+    item["type"] = exercise_type
+    if exercise_type == "mcq":
+        options = item.get("options")
+        if not isinstance(options, list) or len(options) != 4 or not _letter_of(str(item.get("correct_answer", ""))):
+            return None
+    if exercise_type == "sentence_correction" and not str(item.get("incorrect", "")).strip():
+        return None
+    return item
+
+
+def _grammar_clause(exercise_type: str) -> str:
+    return f"La phrase à corriger porte sur {_grammar_focus()}.\n" if exercise_type == "sentence_correction" else ""
+
+
+def _generate_learn_slot(index: int, source: str, level_rule: str, exclude_questions, temperature: float) -> Dict[str, Any] | None:
+    exercise_type, instruction = _LEARN_SLOTS[index]
+    letter = answer_balance.next_letter("learn") if exercise_type == "mcq" else ""
+    prompt = f"""Tu es un tuteur TCF Canada. Rédige UN SEUL exercice en français.
+
+{source}
+
+Exercice demandé : {instruction.format(letter=letter)}
+{_grammar_clause(exercise_type)}{level_rule}
+{_exclusion_block(exclude_questions)}
+
+Réponds avec UN objet JSON exactement de cette forme, en français, sans rien d'autre :
+{_learn_slot_example(exercise_type, letter)}"""
+    for _attempt in range(2):
+        try:
+            item = _valid_slot(exercise_type, _generate_json(prompt, temperature=temperature))
+        except Exception as error:
+            logging.getLogger(__name__).info("learn exercise slot %s failed: %s", index, error)
+            continue
+        if item:
+            return item
+    return None
+
+
+def _generate_learn_set(source: str, level_rule: str, exclude_questions, temperature: float, on_ready=None) -> list[Dict[str, Any]]:
+    from concurrent.futures import as_completed
+
+    exclude = list(exclude_questions or ())
+    futures = {
+        _LEARN_SLOT_EXECUTOR.submit(_generate_learn_slot, i, source, level_rule, exclude, temperature): i
+        for i in range(len(_LEARN_SLOTS))
+    }
+    results: list[Dict[str, Any] | None] = [None] * len(_LEARN_SLOTS)
+    for future in as_completed(futures):
+        index = futures[future]
+        results[index] = future.result()
+        if results[index] is not None and on_ready is not None:
+            on_ready(index, results[index])
+    return _scrub_learn_exercises(_drop_repeated([ex for ex in results if ex], exclude))
+
+
+def generate_learn_exercises(text: str, exclude_questions=(), on_ready=None) -> list[Dict[str, Any]]:
+    """Five exercises grounded in the source text; `on_ready(index, exercise)` fires as each one is ready."""
+    source = f"Texte source (l'exercice porte sur ce texte) :\n{text.strip()}"
+    return _generate_learn_set(source, "", exclude_questions, 0.7, on_ready)
 
 
 def analyze_learn_content(text: str) -> Dict[str, Any]:
     """Overview and exercises are generated in parallel."""
-    from concurrent.futures import ThreadPoolExecutor
-
     with ThreadPoolExecutor(max_workers=2) as pool:
         overview_f = pool.submit(generate_learn_overview, text)
         exercises_f = pool.submit(generate_learn_exercises, text)
@@ -1660,20 +1952,8 @@ def analyze_learn_content(text: str) -> Dict[str, Any]:
 
 
 def generate_more_exercises(topic: str, level: str, summary: str, exclude_questions=()) -> list[Dict[str, Any]]:
-    prompt = f"""Tu es tuteur TCF Canada. Génère exactement 5 NOUVEAUX exercices en français.
-
-Sujet : {topic}
-Niveau : {level}
-Résumé : {summary}
-
-Retourne un JSON : tableau de 5 exercices au format :
-{_LEARN_EXERCISES_TEMPLATE.format(about=f"sur {topic}")}
-
-{_LEARN_RULES.format(letter=random.choice("ABCD"))}
-- Adapter la difficulté au niveau {level}.
-{_exclusion_block(exclude_questions)}"""
-    exercises = _order_learn_exercises(_extract_exercise_list(_generate_json(prompt, temperature=0.8)))
-    return _drop_repeated(exercises, exclude_questions)
+    source = f"Sujet : {topic}\nRésumé du texte étudié : {summary}"
+    return _generate_learn_set(source, f"Adapte la difficulté au niveau {level}. Exercice NOUVEAU.", exclude_questions, 0.8)
 
 
 def _letter_of(answer: str) -> str:
