@@ -30,7 +30,8 @@ import {
 } from "@/lib/exam-progress";
 
 const EXAM_DURATION_SECONDS = 60 * 60;
-const PREFETCH_AHEAD = 4;
+// One item ahead (Mario asked for the next question to be ready); more would start several AI calls at once.
+const PREFETCH_AHEAD = 1;
 
 type DifficultyGroup = "all" | "A1" | "A2" | "B1" | "B2" | "C1" | "C2";
 const DIFFICULTY_RANGES: Record<DifficultyGroup, { start: number; end: number; label: string }> = {

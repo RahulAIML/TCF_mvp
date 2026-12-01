@@ -74,6 +74,27 @@ def _gen_config(**kwargs: Any) -> "types.GenerateContentConfig":
     return types.GenerateContentConfig(**kwargs)
 
 
+# At most this many model calls run at once. A burst (several students, or one page asking for many things)
+# waits its turn instead of everything running together, timing out and being retried on top of itself.
+_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "3"))))
+_LLM_QUEUE_WAIT_SECONDS = float(os.getenv("LLM_QUEUE_WAIT_SECONDS", "90"))
+
+
+class _LlmSlot:
+    def __enter__(self) -> None:
+        if not _LLM_SLOTS.acquire(timeout=_LLM_QUEUE_WAIT_SECONDS):
+            raise RuntimeError("The AI service is busy right now. Please try again in a moment.")
+
+    def __exit__(self, *exc: Any) -> None:
+        _LLM_SLOTS.release()
+
+
+def _gated_stream(chunks: Any) -> Any:
+    """Hold a slot for as long as a streamed answer is being read."""
+    with _LlmSlot():
+        yield from chunks
+
+
 def _gemini_generate(contents: Any, stream: bool = False, **config_kwargs: Any) -> Any:
     """generate_content with the shared client; drops thinking_config once if the model rejects it.
 
@@ -84,14 +105,18 @@ def _gemini_generate(contents: Any, stream: bool = False, **config_kwargs: Any) 
     def once() -> Any:
         global _thinking_enabled
         method = _gemini_client().models.generate_content_stream if stream else _gemini_client().models.generate_content
-        try:
-            return method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs))
-        except Exception as error:
-            if _thinking_enabled and "think" in str(error).lower():
-                logging.getLogger(__name__).warning("Model rejected thinking_config (%s); disabling it.", error)
-                _thinking_enabled = False
+        if stream:
+            return _gated_stream(method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs)))
+        # The slot is taken per attempt, so a retry goes to the back of the line instead of hogging it.
+        with _LlmSlot():
+            try:
                 return method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs))
-            raise
+            except Exception as error:
+                if _thinking_enabled and "think" in str(error).lower():
+                    logging.getLogger(__name__).warning("Model rejected thinking_config (%s); disabling it.", error)
+                    _thinking_enabled = False
+                    return method(model=MODEL_NAME, contents=contents, config=_gen_config(**config_kwargs))
+                raise
 
     return resilience.retry(once, attempts=4, base=0.4, cap=8.0)
 

@@ -27,8 +27,10 @@ import type { ListeningQuestion, ListeningSubmitResult } from "@/types/listening
 
 const FULL_EXAM_QUESTIONS = 39;
 const FULL_EXAM_SECONDS = 35 * 60;
-const EXAM_PREFETCH_AHEAD = 4;
-const PRACTICE_QUEUE_SIZE = 4;
+// One item ahead (Mario asked for the next question to be ready); more would start several AI calls at once.
+const EXAM_PREFETCH_AHEAD = 1;
+// One item ahead (Mario asked for the next question to be ready); more would start several AI calls at once.
+const PRACTICE_QUEUE_SIZE = 1;
 const MAX_PLAYS = 1;
 
 const LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"] as const;

@@ -15,7 +15,8 @@ import {
 } from "@/types/tcf-exam";
 
 const SET_SIZE = 10;
-const QUEUE_AHEAD = 4;
+// One item ahead (Mario asked for the next question to be ready); more would start several AI calls at once.
+const QUEUE_AHEAD = 1;
 
 const LEVEL_LABELS: Record<ReadingLevel, string> = {
   A1: "A1 — Signs, short notes, simple ads",
