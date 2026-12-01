@@ -54,7 +54,7 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit
       - name: Unit tests
-        run: node --experimental-strip-types --test lib/countdown.test.mjs lib/safe-next.test.mjs
+        run: node --experimental-strip-types --test lib/countdown.test.mjs lib/safe-next.test.mjs lib/login-response.test.mjs
       - name: Build
         run: npm run build
         env:

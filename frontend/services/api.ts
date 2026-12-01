@@ -46,6 +46,7 @@ import type { McpCreatedToken, McpInfo, McpTokenRecord } from "@/types/mcp";
 import { getAuthToken } from "@/lib/auth";
 import { getLearnerId } from "@/lib/learner-id";
 import { emitAuthFailure } from "@/lib/auth-events";
+import { parseLoginResponse } from "@/lib/login-response";
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -153,7 +154,7 @@ export async function loginUser(payload: LoginRequest): Promise<AuthResponse> {
     body: JSON.stringify(payload),
     cache: "no-store"
   });
-  return parseResponse<AuthResponse>(res);
+  return parseLoginResponse<AuthResponse>(res, parseResponse);
 }
 
 export async function generateTcfListeningQuestion(
