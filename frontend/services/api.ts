@@ -463,6 +463,18 @@ export async function deleteTtsHistoryItem(id: number): Promise<void> {
   }
 }
 
+/** Remember a vocabulary word as learned on the server (signed-in users only; guests keep it for the session). */
+export async function markVocabularyLearned(word: string, isLearned = true): Promise<void> {
+  if (!getAuthToken()) return;
+  const res = await apiFetch(`${API_BASE_URL}/api/pronunciation/vocabulary/progress`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ word, is_learned: isLearned }),
+    cache: "no-store"
+  });
+  if (!res.ok && res.status !== 404) throw new Error(await friendlyErrorMessage(res));
+}
+
 export async function startTtsJob(
   payload: TtsGenerateRequest
 ): Promise<TtsJobStart> {

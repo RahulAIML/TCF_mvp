@@ -385,8 +385,10 @@ def update_vocabulary_progress(
         if not vocab:
             raise HTTPException(status_code=404, detail="Word not found")
 
-        vocab.practice_count += 1
-        vocab.last_practiced = datetime.utcnow()
+        # Marking a word learned is not a practice attempt: only attempts (scored, or unflagged) count as one.
+        if request.accuracy_score is not None or request.is_learned is None:
+            vocab.practice_count += 1
+            vocab.last_practiced = datetime.utcnow()
         if request.is_learned is not None:
             vocab.is_learned = request.is_learned
         if request.accuracy_score is not None:

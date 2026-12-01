@@ -217,6 +217,12 @@ export default function TtsPage() {
     }
   }, [loadVoices]);
 
+  // An error about the previous text, voice or language is stale once any of them changes.
+  useEffect(() => {
+    setTtsError("");
+    setDownloadError("");
+  }, [text, selectedVoice, language]);
+
   const languageVoices = voices.filter((v) => v.language === language);
   const currentLanguage = LANGUAGES.find((l) => l.code === language) ?? LANGUAGES[0];
 

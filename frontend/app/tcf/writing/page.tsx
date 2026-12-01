@@ -959,11 +959,21 @@ export default function WritingPage() {
             </div>
           )}
         </div>
-        <WritingAssistantPanel
-          contextLabel={assistantContextLabel}
-          contextText={assistantContext}
-          draftText={assistantDraft}
-        />
+        {mode === "exam" && isStarted ? (
+          // The real exam has no helper: the panel (above all "Example", which writes a model answer) is off.
+          <Card className="rounded-2xl border-slate-200 bg-slate-50 shadow-sm" data-testid="writing-support-off">
+            <CardContent className="p-5 space-y-1 text-sm text-slate-600">
+              <p className="font-semibold text-slate-800">Writing Support is off in exam mode</p>
+              <p>The real TCF exam gives no help while you write. Use Practice mode to get grammar tips, translation and examples.</p>
+            </CardContent>
+          </Card>
+        ) : (
+          <WritingAssistantPanel
+            contextLabel={assistantContextLabel}
+            contextText={assistantContext}
+            draftText={assistantDraft}
+          />
+        )}
       </div>
     </TcfAppShell>
   );
