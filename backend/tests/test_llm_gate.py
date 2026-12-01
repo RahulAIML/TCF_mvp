@@ -101,5 +101,7 @@ def test_an_abandoned_stream_releases_its_slot(monkeypatch):
     slots.release()
 
 
-def test_default_cap_is_small():
-    assert 1 <= svc._LLM_SLOTS._initial_value <= 4
+def test_default_cap_never_starves_one_learn_analysis():
+    # One Learn analysis makes 6 calls at once; several students must be able to do it together.
+    assert svc._LLM_SLOTS._initial_value >= 18
+    assert svc._LLM_QUEUE_WAIT_SECONDS >= 120

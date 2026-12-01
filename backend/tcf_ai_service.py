@@ -74,10 +74,11 @@ def _gen_config(**kwargs: Any) -> "types.GenerateContentConfig":
     return types.GenerateContentConfig(**kwargs)
 
 
-# At most this many model calls run at once. A burst (several students, or one page asking for many things)
-# waits its turn instead of everything running together, timing out and being retried on top of itself.
-_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "3"))))
-_LLM_QUEUE_WAIT_SECONDS = float(os.getenv("LLM_QUEUE_WAIT_SECONDS", "90"))
+# A ceiling against runaway use only. A model call is a network wait that costs almost no memory, so normal use
+# runs as freely as it always did: a cap of 3 made one Learn analysis (6 calls at once) queue behind other
+# students and fail with "busy". Memory protection is memory_guard's job (it refuses at the critical level).
+_LLM_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("LLM_CONCURRENCY", "24"))))
+_LLM_QUEUE_WAIT_SECONDS = float(os.getenv("LLM_QUEUE_WAIT_SECONDS", "300"))
 
 
 class _LlmSlot:
