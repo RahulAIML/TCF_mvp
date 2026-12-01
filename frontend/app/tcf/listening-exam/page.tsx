@@ -93,14 +93,13 @@ export default function ListeningExamPage() {
   const [answers, setAnswers] = useState<Record<number, AnswerOption | "">>({});
   const [playCounts, setPlayCounts] = useState<Record<number, number>>({});
   const [loadingQuestion, setLoadingQuestion] = useState(false);
-  const questionSlow = useSlow(loadingQuestion);
+  // Questions currently loading with a visible loader: the clock pauses only while this is > 0.
+  const [loadingPauses, setLoadingPauses] = useState(0);
   const [error, setError] = useState("");
   const [submitNote, setSubmitNote] = useState("");
   const [startedAt, setStartedAt] = useState<string | null>(null);
   const [timerKey, setTimerKey] = useState(0);
   const [timerActive, setTimerActive] = useState(false);
-  // Questions currently loading with a visible loader: the clock pauses only while this is > 0.
-  const [loadingPauses, setLoadingPauses] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [results, setResults] = useState<ListeningSubmitResult | null>(null);
   const [timeUp, setTimeUp] = useState(false);
@@ -125,6 +124,11 @@ export default function ListeningExamPage() {
   const [pendingPracticeLevel, setPendingPracticeLevel] = useState<Level | null>(null);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
   const [audioBusy, setAudioBusy] = useState(false);
+
+  // The exam is waiting on the question on screen. Based on that question still being missing, not on one shared
+  // boolean: concurrent prefetches finishing must not hide the loader (or reset the 90 s Retry) of this one.
+  const examWaiting = isExamStarted && loadingPauses > 0 && !questions[currentQuestion];
+  const questionSlow = useSlow(mode === "exam" ? examWaiting : loadingQuestion);
 
   const questionsRef = useRef<Record<number, ListeningQuestion>>({});
   const inFlightRef = useRef<Partial<Record<number, Promise<ListeningQuestion>>>>({});
@@ -250,7 +254,6 @@ export default function ListeningExamPage() {
     if (existing) return existing;
 
     if (showLoader) {
-      setLoadingQuestion(true);
       setLoadingPauses((count) => count + 1);
     }
     try {
@@ -263,6 +266,9 @@ export default function ListeningExamPage() {
           defer_audio: true,
           target_level: examFocus === "all" ? levelForQuestion(number) : examFocus,
         }).then((question) => {
+          // A request the learner already retried may land late: keep the question they are looking at.
+          const already = questionsRef.current[position];
+          if (already) return already;
           const normalized: ListeningQuestion = {
             ...question,
             transcript: question.transcript ?? question.script,
@@ -282,7 +288,6 @@ export default function ListeningExamPage() {
       return await request;
     } finally {
       if (showLoader) {
-        setLoadingQuestion(false);
         setLoadingPauses((count) => Math.max(0, count - 1));
       }
     }
@@ -325,6 +330,12 @@ export default function ListeningExamPage() {
       setError(errorMessage(err, "Failed to generate question."));
       setIsExamStarted(false);
     }
+  };
+
+  // Retry abandons the request that is stuck and asks again; awaiting the same promise would hang again.
+  const handleRetryQuestion = (position: number) => {
+    delete inFlightRef.current[position];
+    void handleSelectQuestion(position);
   };
 
   const handleSelectQuestion = async (position: number) => {
@@ -389,11 +400,12 @@ export default function ListeningExamPage() {
         };
       });
 
-      const total = questionList.length;
+      // Always scored over the full exam: a question that never loaded counts as unanswered, not as absent.
+      const total = examSize;
       const attempted = questionList.filter(({ position, question }) =>
         (question.user_answer ?? answers[position] ?? "") !== ""
       ).length;
-      const accuracy = attempted ? (correct / attempted) * 100 : 0;
+      const accuracy = total ? (correct / total) * 100 : 0;
 
       setResults({ score: correct, total, attempted, accuracy, results: detailed });
       void submitTcfListeningExam({
@@ -419,7 +431,7 @@ export default function ListeningExamPage() {
     const opened = visitedRef.current.size;
     if (opened < examSize) {
       setSubmitNote(
-        `You opened ${opened} of ${examSize} questions. Your score uses only those questions.`
+        `You opened ${opened} of ${examSize} questions. Unopened questions count as unanswered.`
       );
       setConfirmPartial(true);
       return;
@@ -817,7 +829,7 @@ export default function ListeningExamPage() {
               timer={
                 <TimerClock
                   durationSeconds={examDurationSeconds(examFocus)}
-                  isActive={timerActive && !loadingQuestion && !audioBusy}
+                  isActive={timerActive && !examWaiting && !audioBusy}
                   resetKey={timerKey}
                   onExpire={handleTimerExpire}
                   holdLabel={
@@ -825,7 +837,7 @@ export default function ListeningExamPage() {
                       ? undefined
                       : !timerActive
                         ? "Starts when the first question is ready"
-                        : loadingQuestion || audioBusy
+                        : examWaiting || audioBusy
                           ? "Paused while loading"
                           : undefined
                   }
@@ -885,13 +897,13 @@ export default function ListeningExamPage() {
                     <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
                       <span>{error}</span>
                       {!questions[currentQuestion] && (
-                        <Button size="sm" variant="outline" onClick={() => void handleSelectQuestion(currentQuestion)}>
+                        <Button size="sm" variant="outline" onClick={() => handleRetryQuestion(currentQuestion)}>
                           Retry
                         </Button>
                       )}
                     </div>
                   )}
-                  {loadingQuestion && !currentQuestionData && (
+                  {examWaiting && !currentQuestionData && (
                     <Card className="border-slate-200 shadow-sm rounded-2xl animate-pulse">
                       <CardContent className="p-6 space-y-4">
                         <div className="h-4 w-2/3 rounded bg-slate-200" />
@@ -904,7 +916,7 @@ export default function ListeningExamPage() {
                         {questionSlow ? (
                           <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600" role="alert">
                             <span>{SLOW_MESSAGE}</span>
-                            <Button size="sm" variant="outline" onClick={() => void handleSelectQuestion(currentQuestion)}>Retry</Button>
+                            <Button size="sm" variant="outline" onClick={() => handleRetryQuestion(currentQuestion)}>Retry</Button>
                           </div>
                         ) : (
                           <p className="text-xs text-slate-400 flex items-center gap-1.5">

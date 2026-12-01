@@ -22,6 +22,24 @@ import { SLOW_MESSAGE, useSlow } from "@/lib/slow-load";
 import { createRecorder, microphoneErrorMessage, recordedMime } from "@/lib/audio-mime";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+const LAST_CLIP_KEY = "tcf_tts_last_clip";
+
+/** The same-origin path of a stored recording, so the download goes through the Next /audio rewrite. */
+function downloadPath(url: string): string {
+  if (url.startsWith(API_BASE_URL)) return url.slice(API_BASE_URL.length);
+  return new URL(url, window.location.href).pathname;
+}
+
+function saveLastClip(clip: { url: string; voice_id: string }) {
+  try { localStorage.setItem(LAST_CLIP_KEY, JSON.stringify(clip)); } catch {}
+}
+
+function loadLastClip(): { url: string; voice_id: string } | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAST_CLIP_KEY) ?? "null");
+    return raw && typeof raw.url === "string" ? raw : null;
+  } catch { return null; }
+}
 const FALLBACK_VOICES: TtsVoice[] = [
   { id: "fr-FR-male-1", label: "French Male", language: "fr", gender: "male" },
   { id: "fr-FR-male-2", label: "French Male 2", language: "fr", gender: "male" },
@@ -188,6 +206,9 @@ export default function TtsPage() {
 
   useEffect(() => {
     loadVoices();
+    // Keep the last clip after a reload so the main Download button does not silently vanish.
+    const last = loadLastClip();
+    if (last) setAudioUrl(last.url);
 
     if (getAuthToken()) {
       getTtsHistory().then(setHistory).catch(() => setHistory(loadGuestHistory()));
@@ -296,7 +317,7 @@ export default function TtsPage() {
 
   const handleGenerate = useCallback(async () => {
     if (!text.trim()) return;
-    setGenerating(true); setTtsError(""); setAudioUrl(null); setProgress(null); setNotice("");
+    setGenerating(true); setTtsError(""); setDownloadError(""); setAudioUrl(null); setProgress(null); setNotice("");
     setEvalResult(null); setEvalError("");
     try {
       const voice = voices.find((v) => v.id === selectedVoice);
@@ -317,6 +338,7 @@ export default function TtsPage() {
       if (!audioPath) throw new Error("Generation failed. Please try again.");
       const url = `${API_BASE_URL}${audioPath}`;
       setAudioUrl(url);
+      saveLastClip({ url, voice_id: selectedVoice });
       if (getAuthToken()) {
         getTtsHistory().then(setHistory).catch(() => {});
       } else {
@@ -342,12 +364,15 @@ export default function TtsPage() {
   const handleDownload = useCallback(async (url: string, voiceId: string) => {
     setDownloadError("");
     try {
-      const head = await fetch(url, { method: "HEAD" });
+      // Same-origin via the Next rewrite (/audio/:path* -> backend): no CORS, and the download attribute is honoured.
+      // A cross-origin HEAD is answered from the <audio> player's no-CORS cache entry in Chromium and throws.
+      const path = downloadPath(url);
+      const head = await fetch(path, { method: "HEAD", cache: "no-store" });
       if (head.status === 404) throw new Error("This audio file is no longer available. Generate it again to download it.");
       if (!head.ok) throw new Error("The download failed. Please try again.");
       const a = document.createElement("a");
-      a.href = `${url}${url.includes("?") ? "&" : "?"}download=1`;
-      a.download = `tts_${voiceId}_${Date.now()}`;
+      a.href = `${path}${path.includes("?") ? "&" : "?"}download=1`;
+      a.download = `tts_${voiceId}_${Date.now()}.mp3`;
       a.rel = "noopener";
       document.body.appendChild(a);
       a.click();

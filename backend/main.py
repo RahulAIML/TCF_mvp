@@ -100,11 +100,12 @@ def _cors_headers(scope) -> list[tuple[bytes, bytes]]:
   headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
   origin = headers.get("origin", "")
   if origin not in _ALLOWED_ORIGINS:
-    return []
+    # Always vary on Origin: a no-Origin response (e.g. an <audio> load) must not be reused for a CORS request.
+    return [(b"vary", b"Origin")]
   return [
     (b"access-control-allow-origin", origin.encode("latin-1")),
     (b"access-control-allow-credentials", b"true"),
-    (b"access-control-allow-methods", b"GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    (b"access-control-allow-methods", b"GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"),
     (b"access-control-allow-headers", _CORS_ALLOW_HEADERS.encode("latin-1")),
     (b"access-control-max-age", b"86400"),
     (b"vary", b"Origin"),

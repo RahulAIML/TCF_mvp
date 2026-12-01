@@ -46,3 +46,8 @@ backend/data/audio/
 .claire/
 .claude/
 *.tsbuildinfo
+
+# E2E scratch (generated audio and database)
+frontend/e2e/.audio/
+frontend/test-results/
+frontend/playwright-report/
