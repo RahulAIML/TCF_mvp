@@ -2,17 +2,13 @@
 Gemini Service - transcription, pronunciation evaluation, vocabulary generation and fallback TTS.
 """
 
-import base64
-import io
 import json
 import logging
 import os
 import random
 import re
-import wave
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-import requests as _requests
 from google.genai import types
 from dotenv import load_dotenv
 
@@ -72,8 +68,95 @@ def no_speech_pronunciation_result(expected_text: str) -> Dict[str, Any]:
     }
 
 
+MAX_PRONUNCIATION_ISSUES = 6
+
+_SPEAKING_PRONUNCIATION_PROMPT = """Tu es examinateur de l'expression orale du TCF Canada. Évalue UNIQUEMENT la PRONONCIATION
+du candidat (pas la grammaire ni le vocabulaire) en écoutant les {n} enregistrements audio ci-dessous. Les transcriptions
+servent seulement à repérer les mots.
+
+Barème (score et intelligibility, 0 à 10) :
+- 9-10 : très clair, accent léger ou absent ; 7-8 : accent marqué mais aucune gêne ;
+- 5-6 : erreurs fréquentes mais compréhensible ; 3-4 : compréhension souvent difficile ; 0-2 : inintelligible.
+
+Réponds en JSON valide :
+{{
+  "score": 0-10,
+  "intelligibility": 0-10,
+  "summary": "1 à 2 phrases en français sur la prononciation globale",
+  "issues": [
+    {{"word": "mot ou groupe de mots EXACTEMENT comme dans la transcription",
+      "problem": "ce qui était mal prononcé (voyelle nasale, liaison, r, u/ou, e muet, é/è, accent de groupe…)",
+      "tip": "conseil concret en français pour le corriger"}}
+  ],
+  "strengths": ["point fort de prononciation, en français"]
+}}
+Règles : ne signale que des erreurs RÉELLEMENT entendues dans l'audio (au plus {max_issues}) ; si la prononciation est
+bonne, "issues" peut être vide. N'invente rien. Tout le texte en français."""
+
+
+def _clean_pronunciation_assessment(data: Any, transcripts: List[str], turns: int) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise RuntimeError("Pronunciation assessment returned invalid JSON.")
+    corpus = " ".join(transcripts).lower()
+    issues = []
+    for raw in data.get("issues") or []:
+        if not isinstance(raw, dict):
+            continue
+        word = str(raw.get("word", "")).strip().strip("«»\"'")
+        problem = str(raw.get("problem", "")).strip()
+        tip = str(raw.get("tip", "")).strip()
+        # Only words the candidate actually said: never report an invented mistake.
+        if word and problem and tip and word.lower() in corpus:
+            issues.append({"word": word, "problem": problem, "tip": tip})
+        if len(issues) >= MAX_PRONUNCIATION_ISSUES:
+            break
+    strengths = [str(s).strip() for s in (data.get("strengths") or []) if str(s).strip()][:3]
+    summary = str(data.get("summary", "")).strip() or "Évaluation de la prononciation terminée."
+    return {
+        "score": int(round(_clamp_score(data.get("score")))),
+        "intelligibility": int(round(_clamp_score(data.get("intelligibility")))),
+        "summary": summary,
+        "issues": issues,
+        "strengths": strengths,
+        "turns_assessed": turns,
+        "no_speech": False,
+    }
+
+
+def no_speech_speaking_pronunciation() -> Dict[str, Any]:
+    return {
+        "score": 0, "intelligibility": 0, "summary": NO_SPEECH_MESSAGE,
+        "issues": [], "strengths": [], "turns_assessed": 0, "no_speech": True,
+    }
+
+
 class GeminiService:
     """Gemini calls for the speaking, pronunciation and vocabulary modules."""
+
+    @staticmethod
+    def assess_speaking_pronunciation(turns: List[Tuple[bytes, str, str]], prefiltered: bool = False) -> Dict[str, Any]:
+        """
+        Pronunciation assessment from the candidate's recorded turns: (audio bytes, mime, transcript) each.
+        Silent turns are skipped (unless the caller already did that); returns a no-speech result when none is left.
+        """
+        spoken = [
+            (audio, mime, text) for audio, mime, text in turns
+            if audio and (prefiltered or has_speech(audio, mime))
+        ]
+        if not spoken:
+            return no_speech_speaking_pronunciation()
+        contents: List[Any] = [
+            _SPEAKING_PRONUNCIATION_PROMPT.format(n=len(spoken), max_issues=MAX_PRONUNCIATION_ISSUES)
+        ]
+        for index, (audio, mime, text) in enumerate(spoken, start=1):
+            contents.append(f"Enregistrement {index} — transcription : « {text.strip() or '(non transcrit)'} »")
+            contents.append(types.Part.from_bytes(data=audio, mime_type=base_mime(mime)))
+        response = _gemini_generate(contents, temperature=0.2, response_mime_type="application/json")
+        try:
+            data = _parse_json(getattr(response, "text", "") or "{}")
+        except (json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(f"Pronunciation assessment returned invalid JSON: {error}") from error
+        return _clean_pronunciation_assessment(data, [t for _, _, t in spoken], len(spoken))
 
     @staticmethod
     def transcribe_bytes(audio_data: bytes, language: str = "fr", mime_type: str = "audio/webm") -> str:
@@ -230,38 +313,18 @@ Rules:
         return items[:count]
 
     @staticmethod
-    def generate_tts(text: str, language: str = "fr") -> Optional[bytes]:
-        """Gemini TTS fallback for the pronunciation guide. WAV bytes, or None on failure."""
-        if not GEMINI_API_KEY:
-            return None
+    def generate_tts(text: str, language: str = "fr") -> Optional[Tuple[bytes, str]]:
+        """
+        Gemini TTS fallback for the pronunciation guide: (audio bytes, mime) or None on failure.
+        Goes through tts_service so the audio is edge-cleaned (Gemini leaves a noise burst after the last word).
+        """
         try:
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/"
-                f"models/{GEMINI_TTS_MODEL}:generateContent"
-            )
-            payload = {
-                "contents": [
-                    {"parts": [{"text": f"Say this {_lang_name(language)} text clearly and naturally at normal speed: {text}"}]}
-                ],
-                "generationConfig": {
-                    "response_modalities": ["AUDIO"],
-                    "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": "Aoede"}}},
-                },
-            }
-            resp = _requests.post(url, json=payload, headers={"x-goog-api-key": GEMINI_API_KEY}, timeout=20)
-            resp.raise_for_status()
-            inline = resp.json()["candidates"][0]["content"]["parts"][0]["inlineData"]
-            pcm_bytes = base64.b64decode(inline["data"])
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(24000)
-                wf.writeframes(pcm_bytes)
-            return buf.getvalue()
+            import tts_service
+            voice = tts_service.resolve_voice(language=language, gender="female")
+            result = tts_service.synthesize_gemini(text, voice["id"])
+            return result["data"], result["mime_type"]
         except Exception as exc:
             logger.error("Gemini TTS failed: %s", exc)
             return None
-
 
 gemini_service = GeminiService()

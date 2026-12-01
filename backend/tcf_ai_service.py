@@ -196,15 +196,56 @@ TCF_BASIC_INTERACTIONS = [
     "Apprentissage du français : raisons, difficultés et méthodes du candidat.",
 ]
 
+# Tâche 2 as in the real TCF Canada: the candidate READS the situation card; the examiner only speaks in character.
 TCF_ROLE_PLAYS = [
-    "Vous voulez vous inscrire à un cours de natation pour adultes. L'examinateur joue l'employé du centre sportif : posez-lui des questions (horaires, tarifs, niveau, matériel).",
-    "Vous cherchez un appartement à louer. L'examinateur joue le propriétaire : renseignez-vous sur le logement, le loyer, les charges et la date de disponibilité.",
-    "Vous souhaitez adopter un chien dans un refuge. L'examinateur joue le bénévole : informez-vous sur les conditions, les frais et le suivi.",
-    "Vous voulez organiser une fête dans une salle municipale. L'examinateur joue l'agent de la mairie : demandez la capacité, le prix, les règles et la réservation.",
-    "Un collègue organise un voyage d'équipe. L'examinateur joue ce collègue : posez des questions sur la destination, le programme, le budget et l'hébergement.",
-    "Vous voulez suivre une formation en informatique le soir. L'examinateur joue le conseiller du centre : renseignez-vous sur le contenu, la durée, le prix et le certificat.",
-    "Vous venez d'arriver dans un nouveau quartier. L'examinateur joue votre voisin : posez des questions sur les commerces, les transports et les activités du quartier.",
-    "Vous voulez louer une voiture pour un week-end. L'examinateur joue l'agent de location : informez-vous sur les modèles, l'assurance, le kilométrage et le dépôt.",
+    {
+        "card": "Vous voulez vous inscrire à un cours de natation pour adultes au centre sportif Aqua-Forme. "
+                "Vous vous présentez à l'accueil. Posez des questions sur les horaires, les tarifs, le niveau demandé et le matériel.",
+        "role": "employé(e) de l'accueil du centre sportif Aqua-Forme",
+        "greeting": "Bonjour, bienvenue au centre Aqua-Forme ! Qu'est-ce que je peux faire pour vous ?",
+    },
+    {
+        "card": "Vous cherchez un appartement à louer et vous appelez le propriétaire d'un trois et demie annoncé sur Internet. "
+                "Renseignez-vous sur le logement, le loyer, les charges et la date de disponibilité.",
+        "role": "propriétaire de l'appartement",
+        "greeting": "Allô, oui bonjour ! Vous appelez pour l'appartement, c'est bien ça ?",
+    },
+    {
+        "card": "Vous souhaitez adopter un chien au refuge Les Quatre Pattes. Vous parlez avec un bénévole. "
+                "Informez-vous sur les conditions d'adoption, les frais et le suivi après l'adoption.",
+        "role": "bénévole du refuge Les Quatre Pattes",
+        "greeting": "Bonjour et bienvenue au refuge ! Vous êtes venu voir nos chiens ?",
+    },
+    {
+        "card": "Vous voulez organiser une fête dans une salle municipale. Vous êtes au comptoir de la mairie. "
+                "Demandez la capacité de la salle, le prix, les règles à respecter et comment réserver.",
+        "role": "agent(e) au comptoir de la mairie",
+        "greeting": "Bonjour, service des locations de salles, je vous écoute.",
+    },
+    {
+        "card": "Un collègue organise un voyage d'équipe et vous voulez en savoir plus. "
+                "Posez-lui des questions sur la destination, le programme, le budget et l'hébergement.",
+        "role": "collègue qui organise le voyage d'équipe",
+        "greeting": "Salut ! Tu as vu mon courriel pour le voyage d'équipe ?",
+    },
+    {
+        "card": "Vous voulez suivre une formation en informatique le soir. Vous rencontrez un conseiller du centre de formation. "
+                "Renseignez-vous sur le contenu, la durée, le prix et le certificat obtenu.",
+        "role": "conseiller ou conseillère du centre de formation",
+        "greeting": "Bonjour, asseyez-vous, je vous en prie. En quoi puis-je vous aider ?",
+    },
+    {
+        "card": "Vous venez d'emménager dans un nouveau quartier et vous rencontrez votre voisin dans l'escalier. "
+                "Posez-lui des questions sur les commerces, les transports et les activités du quartier.",
+        "role": "voisin ou voisine qui habite le quartier depuis longtemps",
+        "greeting": "Bonjour ! Vous êtes le nouveau voisin du troisième, non ?",
+    },
+    {
+        "card": "Vous voulez louer une voiture pour une fin de semaine. Vous êtes au comptoir d'une agence de location. "
+                "Informez-vous sur les modèles, l'assurance, le kilométrage et le dépôt.",
+        "role": "agent(e) de l'agence de location de voitures",
+        "greeting": "Bonjour, bienvenue chez Auto-Location ! Que puis-je faire pour vous ?",
+    },
 ]
 
 TCF_OPINION_TOPICS = [
@@ -225,10 +266,11 @@ _SPEAKING_TASK_BRIEFS = {
         "ses loisirs, sa ville, ses projets). Le candidat parle de lui ; toi tu poses une question à la fois."
     ),
     "role_play": (
-        "Tâche 2 du TCF Canada — exercice en interaction (3 minutes 30). "
-        "Tu JOUES le rôle indiqué dans la situation. C'est le CANDIDAT qui pose les questions pour obtenir des "
-        "informations ; toi tu réponds de façon réaliste et précise (prix, horaires, conditions), puis tu l'invites "
-        "brièvement à poursuivre (« Vous avez d'autres questions ? »). Ne pose pas de questions personnelles."
+        "Tâche 2 du TCF Canada — exercice en interaction (3 minutes 30). Le candidat a lu la situation sur une "
+        "fiche ; toi tu es UNIQUEMENT le personnage indiqué, comme dans la vraie vie (jamais l'examinateur, jamais "
+        "de narration). C'est le CANDIDAT qui pose les questions ; tu réponds de façon réaliste et précise (prix, "
+        "horaires, conditions), puis tu peux le relancer brièvement (« Autre chose ? »). Ne décris jamais la "
+        "situation du candidat et ne pose pas de questions personnelles."
     ),
     "opinion": (
         "Tâche 3 du TCF Canada — expression d'un point de vue (4 minutes 30, sans préparation). "
@@ -1127,9 +1169,68 @@ def _is_speaking_low_response(text: str) -> tuple[bool, str]:
 
 _SPEAKING_TOPIC_LISTS = {
     "basic_interaction": TCF_BASIC_INTERACTIONS,
-    "role_play": TCF_ROLE_PLAYS,
+    "role_play": [r["card"] for r in TCF_ROLE_PLAYS],
     "opinion": TCF_OPINION_TOPICS,
 }
+
+# Phrases that mean the examiner is narrating the candidate's situation instead of speaking in character.
+_ROLE_PLAY_NARRATION = (
+    "vous venez", "vous voulez", "vous souhaitez", "vous cherchez", "votre situation", "je joue", "je vais jouer",
+    "dans cette situation", "jeu de rôle", "je suis votre examinat", "posez-moi vos questions sur",
+)
+
+
+def role_play_opening_is_in_character(opening: str) -> bool:
+    lowered = opening.lower()
+    return not any(phrase in lowered for phrase in _ROLE_PLAY_NARRATION)
+
+
+def _role_for_card(card: str | None) -> dict | None:
+    for item in TCF_ROLE_PLAYS:
+        if card and item["card"] == card:
+            return item
+    return None
+
+
+_GENERIC_ROLE = "la personne que le candidat rencontre dans cette situation"
+# Work for any place: used only when the model's own greeting would narrate the situation or is unavailable.
+GENERIC_ROLE_GREETINGS = (
+    "Bonjour ! Qu'est-ce que je peux faire pour vous ?",
+    "Bonjour, je vous écoute.",
+    "Bonjour, bienvenue ! En quoi puis-je vous aider ?",
+    "Bonjour ! Vous avez une question ?",
+)
+# topic_bank writes Task 2 topics as "À <ville>, vous êtes dans <lieu>. L'examinateur joue <rôle> : <consigne>".
+_ROLE_TOPIC_RE = re.compile(r"^(?P<where>.+?)\.\s*L'examinateur joue\s+(?P<partner>.+?)\s*:\s*(?P<ask>.+)$", re.S)
+
+
+def role_play_card_and_role(topic: str, role: str | None = None) -> tuple[str, str]:
+    """
+    (card the candidate reads, character the examiner plays) for any Task 2 topic: a curated scenario, a card the
+    model wrote, or a topic_bank string. The candidate's card never says that the examiner "plays" someone.
+    """
+    topic = (topic or "").strip()
+    curated = _role_for_card(topic)
+    if curated:
+        return curated["card"], role or curated["role"]
+    match = _ROLE_TOPIC_RE.match(topic)
+    if match:
+        partner = match.group("partner").strip()
+        ask = match.group("ask").strip().rstrip(".")
+        ask = ask[:1].upper() + ask[1:]
+        return f"{match.group('where').strip()}. Vous parlez avec {partner}. {ask}.", role or partner
+    return topic, role or _GENERIC_ROLE
+
+
+def scenario_card_for(task_type: str, topic: str | None) -> str | None:
+    """What the candidate reads on screen: the situation for Task 2, the debate question for Task 3."""
+    if not topic:
+        return None
+    if task_type == "role_play":
+        return role_play_card_and_role(topic)[0]
+    if task_type == "opinion":
+        return topic
+    return None
 
 
 def _resolve_examiner(examiner_name: str | None, session_id: str | None) -> tuple[str, str]:
@@ -1149,17 +1250,26 @@ def _build_speaking_prompt(
     session_id: str | None,
     session_topic: str | None,
     examiner_name: str | None = None,
-) -> tuple[str, str, str]:
-    """Return (prompt, chosen_topic, examiner_name) for the examiner's next turn."""
+    examiner_role: str | None = None,
+) -> tuple[str, str, str, str | None]:
+    """Return (prompt, chosen_topic, examiner_name, examiner_role) for the examiner's next turn."""
     chosen_topic = session_topic if session_topic else topic_bank.speaking_topic(task_type)
     task_brief = _SPEAKING_TASK_BRIEFS.get(task_type, _SPEAKING_TASK_BRIEFS["opinion"])
     name, title = _resolve_examiner(examiner_name, session_id)
 
+    curated_role: dict | None = None
+    if task_type == "role_play":
+        card, role = role_play_card_and_role(chosen_topic, examiner_role)
+        curated_role = _role_for_card(chosen_topic)
+    else:
+        card, role = chosen_topic, None
+
     is_start = message == "__START__"
     message_text = "" if is_start else message
+    speaker = "Interlocuteur" if task_type == "role_play" else name
 
     history_text = "\n".join(
-        f"{'Candidat' if m['role'] == 'user' else name}: {m['content']}"
+        f"{'Candidat' if m['role'] == 'user' else speaker}: {m['content']}"
         for m in history
     )
     asked_questions = [m["content"] for m in history if m.get("role") == "assistant"]
@@ -1177,22 +1287,46 @@ def _build_speaking_prompt(
         if mode == "exam" else ""
     )
 
-    if is_start:
-        if task_type == "role_play":
+    if task_type == "role_play":
+        example = f" Par exemple : « {curated_role['greeting']} »" if curated_role else ""
+        if is_start:
             task_opening = (
-                f"Ouvre l'échange : salue le candidat en te présentant (« Bonjour, je m'appelle {name}. »), "
-                f"rappelle la situation en une phrase ({chosen_topic}) puis indique que tu joues ton rôle et "
-                "invite-le à te poser ses questions."
+                "Le candidat arrive. Accueille-le en UNE phrase courte et naturelle, dans ton personnage, comme dans "
+                f"la vraie vie.{example} Ne te présente pas comme examinateur, ne résume pas sa situation, "
+                "ne dis pas quel rôle tu joues."
             )
         else:
             task_opening = (
-                f"Ouvre l'échange : « Bonjour, je m'appelle {name}, je suis votre {title} aujourd'hui. » "
-                f"Puis pose UNE seule question claire pour lancer le sujet : {chosen_topic}"
+                "Réponds dans ton personnage, précisément, à la DERNIÈRE question du candidat, avec des informations "
+                "réalistes et cohérentes avec ce que tu as déjà dit."
             )
-    elif task_type == "role_play":
+        prompt = f"""Pour cette tâche tu joues : {role}.
+{task_brief}
+Situation lue par le candidat (ne la récite pas) : {card}
+{exam_instruction}
+{hint_instruction}
+
+RÈGLES ABSOLUES :
+- Tu restes entièrement dans ton personnage ; aucune narration, aucun commentaire d'examinateur.
+- Ne répète jamais une réplique déjà prononcée.
+- 1 à 2 phrases maximum, ton naturel, français standard (contexte canadien bienvenu).
+{asked_block}
+
+{task_opening}
+
+Historique :
+{history_text}
+
+Candidat : {message_text}
+
+Réponds uniquement par ta réplique (1-2 phrases). Texte brut, sans guillemets.
+"""
+        return prompt, chosen_topic, name, role
+
+    if is_start:
         task_opening = (
-            "Continue la conversation dans ton rôle. Réponds précisément à la DERNIÈRE question du candidat "
-            "avec des informations réalistes et cohérentes avec ce que tu as déjà dit."
+            f"Ouvre l'échange : « Bonjour, je m'appelle {name}, je suis votre {title} aujourd'hui. » "
+            f"Puis pose UNE seule question claire pour lancer le sujet : {chosen_topic}"
         )
     else:
         task_opening = (
@@ -1223,7 +1357,7 @@ Candidat : {message_text}
 
 Réponds uniquement en tant que {name} (1-2 phrases). Texte brut uniquement, sans guillemets autour de ta réponse.
 """
-    return prompt, chosen_topic, name
+    return prompt, chosen_topic, name, None
 
 
 def _trim_speaking_reply(reply_text: str) -> str:
@@ -1242,6 +1376,15 @@ def speaking_reply_audio(reply_text: str, session_id: str | None) -> str | None:
         return None
 
 
+def _session_meta(task_type: str, topic: str, name: str, role: str | None) -> dict[str, object]:
+    return {
+        "session_topic": topic,
+        "examiner_name": name,
+        "examiner_role": role,
+        "scenario_card": scenario_card_for(task_type, topic),
+    }
+
+
 def generate_tcf_speaking_reply(
     message: str,
     history: list[dict[str, str]],
@@ -1251,17 +1394,19 @@ def generate_tcf_speaking_reply(
     session_id: str | None = None,
     session_topic: str | None = None,
     examiner_name: str | None = None,
+    examiner_role: str | None = None,
 ) -> dict[str, object]:
     """Examiner reply for TCF Canada speaking. task_type: 'basic_interaction' | 'role_play' | 'opinion'."""
-    prompt, chosen_topic, name = _build_speaking_prompt(
-        message, history, task_type, mode, hints, session_id, session_topic, examiner_name
+    prompt, chosen_topic, name, role = _build_speaking_prompt(
+        message, history, task_type, mode, hints, session_id, session_topic, examiner_name, examiner_role
     )
     reply_text = _trim_speaking_reply(_generate_text(prompt, temperature=0.75))
+    if task_type == "role_play" and message == "__START__" and not role_play_opening_is_in_character(reply_text):
+        reply_text = random.choice(GENERIC_ROLE_GREETINGS)
     return {
         "reply": reply_text,
         "audio_url": speaking_reply_audio(reply_text, session_id),
-        "session_topic": chosen_topic,
-        "examiner_name": name,
+        **_session_meta(task_type, chosen_topic, name, role),
     }
 
 
@@ -1274,15 +1419,16 @@ def stream_tcf_speaking_reply(
     session_id: str | None = None,
     session_topic: str | None = None,
     examiner_name: str | None = None,
+    examiner_role: str | None = None,
 ):
     """
     Yield ("meta", {...}) first, then ("token", str) chunks of the examiner reply, then ("reply", full_text).
     Audio is produced by the caller once the full text is known.
     """
-    prompt, chosen_topic, name = _build_speaking_prompt(
-        message, history, task_type, mode, hints, session_id, session_topic, examiner_name
+    prompt, chosen_topic, name, role = _build_speaking_prompt(
+        message, history, task_type, mode, hints, session_id, session_topic, examiner_name, examiner_role
     )
-    yield "meta", {"session_topic": chosen_topic, "examiner_name": name}
+    yield "meta", _session_meta(task_type, chosen_topic, name, role)
     _ensure_api_key()
     parts: list[str] = []
     for chunk in _gemini_generate(prompt, stream=True, temperature=0.75):
@@ -1296,7 +1442,7 @@ def stream_tcf_speaking_reply(
 def generate_tcf_speaking_opening(task_type: str, avoid_topics: list[str] | None = None) -> dict[str, object]:
     """
     A fresh session opening for the pre-generation pool: new topic + examiner's first line + audio,
-    in one Gemini call. Falls back to the curated topic list when the model output is unusable.
+    in one Gemini call. Task 2 returns a scenario card for the candidate and an in-character greeting.
     """
     name, title = _pick_examiner(None)
     brief = _SPEAKING_TASK_BRIEFS.get(task_type, _SPEAKING_TASK_BRIEFS["opinion"])
@@ -1311,17 +1457,43 @@ def generate_tcf_speaking_opening(task_type: str, avoid_topics: list[str] | None
     avoid = ""
     if avoid_topics:
         avoid = "\nSujets déjà utilisés (en choisir un TOUT AUTRE) :\n" + "\n".join(f"- {t[:140]}" for t in avoid_topics[-25:])
+
     if task_type == "role_play":
-        opening_rule = (
-            f"opening : salue (« Bonjour, je m'appelle {name}. »), rappelle la situation en une phrase, "
-            "dis quel rôle tu joues et invite le candidat à te poser ses questions."
+        samples = random.sample(TCF_ROLE_PLAYS, 4)
+        greetings = "\n".join(f"- {r['greeting']}" for r in samples)
+        card_examples = "\n".join(f"- {r['card']}" for r in samples[:2])
+        card_examples += "\n" + "\n".join(
+            f"- {role_play_card_and_role(topic_bank.speaking_topic(task_type))[0]}" for _ in range(2)
         )
+        prompt = f"""{brief}
+
+Crée une NOUVELLE situation de Tâche 2 réaliste (vie courante au Canada, niveau B1-B2), dans le style de ces fiches :
+{card_examples}{avoid}
+Lieu à privilégier cette fois : {situation}.
+
+Réponds en JSON :
+{{
+  "card": "la fiche lue par le candidat, au vouvoiement : 'Vous voulez … Vous êtes / vous appelez … Posez des questions sur …' (2 phrases, 4 points à demander)",
+  "role": "le personnage que tu joues (ex. réceptionniste du centre d'escalade Vertical)",
+  "opening": "ta toute première réplique, DANS TON PERSONNAGE : un accueil court et naturel (1 phrase)"
+}}
+Exemples de premières répliques correctes :
+{greetings}
+Règles pour "opening" : tu ne te présentes PAS comme examinateur, tu ne décris PAS la situation du candidat
+(pas de « vous venez… », « vous voulez… »), tu ne dis PAS quel rôle tu joues. Pas de crochets. JSON valide uniquement."""
+        payload = _generate_json(prompt, temperature=0.95)
+        card = str(payload.get("card", "")).strip()
+        role = str(payload.get("role", "")).strip()
+        opening = _trim_speaking_reply(str(payload.get("opening", "")))
+        if len(card) < 40 or len(role) < 4 or len(opening) < 10 or "[" in opening:
+            raise RuntimeError("Speaking opening generation returned unusable content.")
+        card = role_play_card_and_role(card, role)[0]
+        if not role_play_opening_is_in_character(opening):
+            raise RuntimeError("Role-play opening narrated the candidate's situation.")
+        topic = card
     else:
-        opening_rule = (
-            f"opening : « Bonjour, je m'appelle {name}, je suis votre {title} aujourd'hui. » "
-            "suivi d'UNE seule question claire qui lance le sujet."
-        )
-    prompt = f"""Tu es {name}, {title} TCF Canada. {brief}
+        role = None
+        prompt = f"""Tu es {name}, {title} TCF Canada. {brief}
 
 Crée une NOUVELLE situation d'examen réaliste (contexte canadien ou francophone, vie courante, niveau B1-B2).
 Forme à privilégier cette fois : {situation}.
@@ -1333,16 +1505,18 @@ Réponds en JSON :
   "topic": "la situation ou la question du sujet, en une phrase, en français correct avec accents",
   "opening": "ta première réplique (1-2 phrases)"
 }}
-Règles : {opening_rule} Pas de crochets ni de placeholders. JSON valide uniquement."""
-    payload = _generate_json(prompt, temperature=0.95)
-    topic = str(payload.get("topic", "")).strip()
-    opening = _trim_speaking_reply(str(payload.get("opening", "")))
-    if len(topic) < 15 or len(opening) < 15 or "[" in opening:
-        raise RuntimeError("Speaking opening generation returned unusable content.")
+Règles : opening = « Bonjour, je m'appelle {name}, je suis votre {title} aujourd'hui. » suivi d'UNE seule question
+claire et naturelle qui lance le sujet. Pas de crochets ni de placeholders. JSON valide uniquement."""
+        payload = _generate_json(prompt, temperature=0.95)
+        topic = str(payload.get("topic", "")).strip()
+        opening = _trim_speaking_reply(str(payload.get("opening", "")))
+        if len(topic) < 15 or len(opening) < 15 or "[" in opening:
+            raise RuntimeError("Speaking opening generation returned unusable content.")
+
     audio_url = speaking_reply_audio(opening, None)
     if not audio_url:
         raise RuntimeError("Speaking opening audio could not be generated.")
-    return {"reply": opening, "audio_url": audio_url, "session_topic": topic, "examiner_name": name}
+    return {"reply": opening, "audio_url": audio_url, **_session_meta(task_type, topic, name, role)}
 
 
 _SPEAKING_LOW_FEEDBACK = {

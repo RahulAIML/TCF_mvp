@@ -21,7 +21,15 @@ import topic_bank
 from content_bank import DurablePool
 from gemini_service import MAX_VOCAB_COUNT, gemini_service
 from learner import active_learner
-from tcf_ai_service import TCF_EXAMINER_NAMES, generate_tcf_speaking_opening, generate_tcf_speaking_reply
+from tcf_ai_service import (
+    GENERIC_ROLE_GREETINGS,
+    TCF_EXAMINER_NAMES,
+    generate_tcf_speaking_opening,
+    generate_tcf_speaking_reply,
+    role_play_card_and_role,
+    role_play_opening_is_in_character,
+    scenario_card_for,
+)
 
 SPEAKING_TASK_TYPES = ("basic_interaction", "role_play", "opinion")
 VOCAB_SET_SIZE = 15
@@ -55,6 +63,15 @@ def _remember_topic(task_type: str, topic: str, learner: str) -> None:
             _topic_fingerprints[task_type].append(fp)
         _recent_topics[task_type].append(topic)
     content_bank.remember(learner, "speaking_topic", dedupe.fingerprint(topic), dedupe.simhash_of(topic), label=topic[:240])
+
+
+def role_play_opening_is_usable(opening: dict) -> bool:
+    """A Task 2 opening needs the candidate's card, the character, and an in-character greeting."""
+    return (
+        bool(opening.get("scenario_card"))
+        and bool(opening.get("examiner_role"))
+        and role_play_opening_is_in_character(str(opening.get("reply", "")))
+    )
 
 
 def _produce_opening(task_type: str) -> dict:
@@ -96,6 +113,8 @@ def take_opening(task_type: str, mode: str, hints: bool, session_id: Optional[st
         if opening is None:
             break
         topic = str(opening.get("session_topic", ""))
+        if task_type == "role_play" and not role_play_opening_is_usable(opening):
+            continue  # stored before the situation-card format: the examiner would narrate the situation
         if topic and _topic_blocked(task_type, topic, learner):
             continue
         if topic:
@@ -129,10 +148,17 @@ def take_opening(task_type: str, mode: str, hints: bool, session_id: Optional[st
     _remember_topic(task_type, topic, learner)
     logging.getLogger("tcf.speaking").warning("Speaking opening used the offline template: %s", last_error)
     if task_type == "role_play":
-        reply = f"Bonjour, je m'appelle {name}. {topic}"
-    else:
-        reply = f"Bonjour, je m'appelle {name}, je suis votre examinateur aujourd'hui. {topic}"
-    return {"reply": reply, "audio_url": None, "session_topic": topic, "examiner_name": name}
+        # The candidate reads the situation card; the examiner only greets in character.
+        card, role = role_play_card_and_role(topic)
+        return {
+            "reply": random.choice(GENERIC_ROLE_GREETINGS), "audio_url": None, "session_topic": topic,
+            "examiner_name": name, "examiner_role": role, "scenario_card": card,
+        }
+    reply = f"Bonjour, je m'appelle {name}, je suis votre examinateur aujourd'hui. {topic}"
+    return {
+        "reply": reply, "audio_url": None, "session_topic": topic, "examiner_name": name,
+        "scenario_card": scenario_card_for(task_type, topic),
+    }
 
 
 # ── Vocabulary ──────────────────────────────────────────────────────────────

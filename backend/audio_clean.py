@@ -42,6 +42,12 @@ FADE_IN_MS = 12
 FADE_OUT_MS = 60
 MIN_SPEECH_MS = 150
 TRANSITION_FRAMES = 3        # quiet-but-not-silent frames tolerated between the silence and a burst (codec ramps)
+QUIET_FRACTION = 0.08        # below this a frame is quiet: silence or the hiss floor Gemini leaves after speech
+ISOLATED_MAX_MS = 200        # an edge event this short, after a pause, cannot be a word
+ISOLATION_GAP_MS = 120       # minimum quiet gap separating an edge event from the speech
+MAX_EDGE_EVENTS = 3          # burst + breath + click: remove up to this many isolated events per edge
+KEEP_DECAY_MS = 80           # quiet frames kept after the last word (natural decay) before the fade
+KEEP_ONSET_MS = 30           # quiet frames kept before the first word (breath-in onset) before the fade-in
 
 
 @dataclass
@@ -112,6 +118,72 @@ def _is_burst_frame(x: np.ndarray, i: int, frame: int, rms: np.ndarray, ref: flo
   return _voicing(win, rate) < VOICED_MAX and _flatness(win, rate) > FLATNESS_MIN
 
 
+BURST_MIN_LEVEL = 0.4        # an isolated event must reach this fraction of the speech level to count as a burst
+BURST_NOISY_SHARE = 0.7      # and this share of its frames must be noise (flat spectrum, no pitch) or on the rails
+
+
+def _region_is_burst(x: np.ndarray, rms: np.ndarray, lo: int, hi: int, frame: int, rate: int, ref: float) -> bool:
+  """
+  True when the frames [lo, hi) are a burst: loud, and noise-like in most frames. Every frame is judged on its own
+  40 ms window, so a short real word (a pitched syllable, however its formants move) is never mistaken for noise.
+  """
+  if hi <= lo or float(np.max(rms[lo:hi])) < BURST_MIN_LEVEL * ref:
+    return False
+  noisy = 0
+  for i in range(lo, hi):
+    if _is_burst_frame(x, i, frame, rms, ref, rate):
+      noisy += 1
+  return noisy >= BURST_NOISY_SHARE * (hi - lo)
+
+
+def _drop_isolated_edge_events(x: np.ndarray, rms: np.ndarray, start: int, end: int, frame: int, rate: int,
+                               ref: float, from_end: bool) -> tuple[int, float]:
+  """
+  Remove short, unvoiced events that sit alone at an edge after a pause (Gemini's end-of-speech noise burst,
+  a breath, a click). Returns the new edge (frame index) and the total duration removed in ms.
+  """
+  quiet = QUIET_FRACTION * ref
+  max_len = ISOLATED_MAX_MS // FRAME_MS
+  min_gap = ISOLATION_GAP_MS // FRAME_MS
+  removed_ms = 0.0
+  for _ in range(MAX_EDGE_EVENTS):
+    if from_end:
+      e = end
+      while e > start and rms[e - 1] < quiet:
+        e -= 1
+      s_ = e
+      while s_ > start and rms[s_ - 1] >= quiet:
+        s_ -= 1
+      g = s_
+      while g > start and rms[g - 1] < quiet:
+        g -= 1
+      event, gap = e - s_, s_ - g
+      if not (0 < event <= max_len and gap >= min_gap and g > start):
+        break
+      if not _region_is_burst(x, rms, s_, e, frame, rate, ref):
+        break
+      end = s_
+      removed_ms += event * FRAME_MS
+    else:
+      s_ = start
+      while s_ < end and rms[s_] < quiet:
+        s_ += 1
+      e = s_
+      while e < end and rms[e] >= quiet:
+        e += 1
+      g = e
+      while g < end and rms[g] < quiet:
+        g += 1
+      event, gap = e - s_, g - e
+      if not (0 < event <= max_len and gap >= min_gap and g < end):
+        break
+      if not _region_is_burst(x, rms, s_, e, frame, rate, ref):
+        break
+      start = e
+      removed_ms += event * FRAME_MS
+  return (end if from_end else start), removed_ms
+
+
 def _speech_level(rms: np.ndarray) -> float:
   if len(rms) == 0:
     return 0.0
@@ -137,6 +209,13 @@ def clean_pcm(pcm: bytes, rate: int = 24000) -> tuple[bytes, CleanReport]:
     silence = SILENCE_FRACTION * ref
     start, end = 0, len(rms)                       # in frames: [start, end)
 
+    # ---- Isolated edge events first: a short unvoiced event after a pause (often after a hiss floor that sits just
+    # above "silence", which hid it from the run check below) is never part of a word.
+    end, removed = _drop_isolated_edge_events(x, rms, start, end, frame, rate, ref, from_end=True)
+    report.burst_tail_ms += removed
+    start, removed = _drop_isolated_edge_events(x, rms, start, end, frame, rate, ref, from_end=False)
+    report.burst_head_ms += removed
+
     # ---- END: skip trailing silence, then drop a trailing run of loud, flat, unvoiced frames
     while end > start and rms[end - 1] < silence:
       end -= 1
@@ -152,7 +231,7 @@ def clean_pcm(pcm: bytes, rate: int = 24000) -> tuple[bytes, CleanReport]:
       j -= 1
     if run * FRAME_MS >= MIN_BURST_MS and j >= start:
       end = j + 1
-      report.burst_tail_ms = run * FRAME_MS
+      report.burst_tail_ms += run * FRAME_MS
       while end > start and rms[end - 1] < silence:   # silence the burst was sitting after
         end -= 1
 
@@ -170,9 +249,20 @@ def clean_pcm(pcm: bytes, rate: int = 24000) -> tuple[bytes, CleanReport]:
       j += 1
     if run * FRAME_MS >= MIN_BURST_MS and j < end:
       start = j
-      report.burst_head_ms = run * FRAME_MS
+      report.burst_head_ms += run * FRAME_MS
       while start < end and rms[start] < silence:
         start += 1
+
+    # Drop the hiss floor after the last word, keeping a short natural decay under the fade-out.
+    quiet = QUIET_FRACTION * ref
+    last = end
+    while last > start and rms[last - 1] < quiet:
+      last -= 1
+    end = min(end, last + KEEP_DECAY_MS // FRAME_MS)
+    first = start
+    while first < end and rms[first] < quiet:
+      first += 1
+    start = max(start, first - KEEP_ONSET_MS // FRAME_MS)
 
     if end - start < MIN_SPEECH_MS // FRAME_MS:   # nothing sensible left: do not touch the audio
       return pcm, CleanReport()

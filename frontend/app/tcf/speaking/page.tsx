@@ -8,7 +8,12 @@ import AudioSpeakingRecorder, { AudioSpeakingRecorderHandle } from "@/components
 import TimerClock from "@/components/TimerClock";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { fetchSpeakingOpening, streamConversation, streamSpeakingEvaluation } from "@/services/speakingApi";
+import {
+  assessSpeakingPronunciation,
+  fetchSpeakingOpening,
+  streamConversation,
+  streamSpeakingEvaluation,
+} from "@/services/speakingApi";
 import ExamResumeDialog from "@/components/ExamResumeDialog";
 import {
   saveExamProgress,
@@ -18,10 +23,12 @@ import {
   type SpeakingProgressState,
 } from "@/lib/exam-progress";
 import type {
+  RecordedTurn,
   TcfConversationMessage,
   TcfConversationResponse,
   TcfSpeakingEvaluationResponse,
   TcfSpeakingMode,
+  TcfSpeakingPronunciationResult,
   TcfSpeakingTaskType
 } from "@/types/tcf-speaking";
 
@@ -32,6 +39,7 @@ const EXAM_DURATION_SECONDS: Record<TcfSpeakingTaskType, number> = {
   opinion: 4 * 60 + 30,
 };
 const MAX_EXCHANGES = 5;
+const MAX_RECORDED_TURNS = 6;
 
 type ConvState = "idle" | "listening" | "processing" | "speaking";
 
@@ -56,6 +64,10 @@ export default function SpeakingPage() {
   const [hintsEnabled, setHintsEnabled] = useState(true);
   const [handsFreeEnabled, setHandsFreeEnabled] = useState(false);
   const [userTurnCount, setUserTurnCount] = useState(0);
+  const [scenarioCard, setScenarioCard] = useState<string | null>(null);
+  const [pronunciation, setPronunciation] = useState<TcfSpeakingPronunciationResult | null>(null);
+  const [pronunciationLoading, setPronunciationLoading] = useState(false);
+  const [pronunciationError, setPronunciationError] = useState("");
 
   const [showResumeDialog, setShowResumeDialog] = useState(false);
   const [resumeSavedAt, setResumeSavedAt] = useState(0);
@@ -89,6 +101,12 @@ export default function SpeakingPage() {
   }, [isExamStarted, evaluation, history, taskType, userTurnCount]);
   const sessionTopicRef = useRef<string | null>(null);
   const examinerNameRef = useRef<string | null>(null);
+  const examinerRoleRef = useRef<string | null>(null);
+  // The candidate's spoken turns (audio + transcript), assessed for pronunciation at the end.
+  const recordedTurnsRef = useRef<RecordedTurn[]>([]);
+  const handleRecording = useCallback((blob: Blob, text: string) => {
+    recordedTurnsRef.current = [...recordedTurnsRef.current, { blob, transcript: text }].slice(-MAX_RECORDED_TURNS);
+  }, []);
   const openingRef = useRef<Partial<Record<TcfSpeakingTaskType, Promise<TcfConversationResponse>>>>({});
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const recorderRef = useRef<AudioSpeakingRecorderHandle | null>(null);
@@ -201,9 +219,15 @@ export default function SpeakingPage() {
     setTimerActive(false);
     setIsExamStarted(false);
     setUserTurnCount(0);
+    setScenarioCard(null);
+    setPronunciation(null);
+    setPronunciationError("");
+    setPronunciationLoading(false);
     sessionIdRef.current = null;
     sessionTopicRef.current = null;
     examinerNameRef.current = null;
+    examinerRoleRef.current = null;
+    recordedTurnsRef.current = [];
   }, [stopAudio]);
 
   const resetAfterEvaluation = useCallback(() => {
@@ -217,11 +241,28 @@ export default function SpeakingPage() {
     setTimerActive(false);
     setIsExamStarted(false);
     setUserTurnCount(0);
+    setScenarioCard(null);
     sessionIdRef.current = null;
     sessionTopicRef.current = null;
     examinerNameRef.current = null;
+    examinerRoleRef.current = null;
+    recordedTurnsRef.current = [];
     setTaskType(null);
   }, [stopAudio]);
+
+  /** Runs alongside the main evaluation: pronunciation judged from the recorded audio of each turn. */
+  const runPronunciation = useCallback((turns: RecordedTurn[]) => {
+    setPronunciation(null);
+    setPronunciationError("");
+    if (turns.length === 0) return;
+    setPronunciationLoading(true);
+    assessSpeakingPronunciation(turns)
+      .then((result) => setPronunciation(result))
+      .catch((err) => setPronunciationError(
+        err instanceof Error ? err.message : "L'analyse de la prononciation a échoué. Réessayez.",
+      ))
+      .finally(() => setPronunciationLoading(false));
+  }, []);
 
   const handleEvaluate = useCallback(async () => {
     if (historyRef.current.length === 0) {
@@ -245,6 +286,9 @@ export default function SpeakingPage() {
     setConvState("processing");
     // Snapshot history now before resetAfterEvaluation wipes it.
     const historySnapshot = [...historyRef.current];
+    const turnsSnapshot = [...recordedTurnsRef.current];
+    setPronunciation(null);
+    setPronunciationError("");
     setTimerActive(false);
     let modelAnswer = "";
     let gotScores = false;
@@ -264,12 +308,14 @@ export default function SpeakingPage() {
       );
       if (!gotScores) throw new Error("The evaluation could not be completed. Please try again.");
       resetAfterEvaluation();
+      // One heavy request at a time: the pronunciation analysis starts only once the evaluation has finished.
+      runPronunciation(turnsSnapshot);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to evaluate speaking.");
     } finally {
       setConvState("idle");
     }
-  }, [taskType, mode, resetAfterEvaluation]);
+  }, [taskType, mode, resetAfterEvaluation, runPronunciation]);
 
   // Keep the ref up-to-date so audio callbacks always call the latest version.
   handleEvaluateRef.current = handleEvaluate;
@@ -327,6 +373,8 @@ export default function SpeakingPage() {
       prefetchOpening(taskType);
       sessionTopicRef.current = response.session_topic ?? null;
       examinerNameRef.current = response.examiner_name ?? null;
+      examinerRoleRef.current = response.examiner_role ?? null;
+      setScenarioCard(response.scenario_card ?? null);
       const assistantMessage: TcfConversationMessage = { role: "assistant", content: response.reply };
       setHistory([assistantMessage]);
 
@@ -424,11 +472,14 @@ export default function SpeakingPage() {
           session_id: sessionIdRef.current ?? undefined,
           session_topic: sessionTopicRef.current ?? undefined,
           examiner_name: examinerNameRef.current ?? undefined,
+          examiner_role: examinerRoleRef.current ?? undefined,
         },
         {
           onMeta: (meta) => {
             if (meta.session_topic) sessionTopicRef.current = meta.session_topic;
             if (meta.examiner_name) examinerNameRef.current = meta.examiner_name;
+            if (meta.examiner_role) examinerRoleRef.current = meta.examiner_role;
+            if (meta.scenario_card) setScenarioCard(meta.scenario_card);
           },
           onToken: (token) => { streamed += token; showText(streamed); },
           onReply: (reply) => { replyText = reply; showText(reply); },
@@ -668,6 +719,15 @@ export default function SpeakingPage() {
                   </span>
                 </div>
 
+                {scenarioCard && (
+                  <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 px-4 py-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-500">
+                      {taskType === "role_play" ? "Situation — lisez la consigne" : "Sujet"}
+                    </p>
+                    <p className="mt-1 text-sm leading-relaxed text-slate-800">{scenarioCard}</p>
+                  </div>
+                )}
+
                 <audio ref={audioRef} className="hidden" />
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -693,6 +753,7 @@ export default function SpeakingPage() {
                   ref={recorderRef}
                   hideButton={true}
                   onTranscript={handleTranscript}
+                  onRecording={handleRecording}
                   onError={(message) => setError(message)}
                   onListeningChange={(listening) => {
                     if (!listening && convStateRef.current === "listening") setConvState("idle");
@@ -800,6 +861,58 @@ export default function SpeakingPage() {
                   ) : convState === "processing" ? (
                     <p className="text-xs text-slate-500">Writing a model response…</p>
                   ) : null}
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Pronunciation — judged from the recorded audio, runs alongside the evaluation */}
+            {(pronunciation || pronunciationLoading || pronunciationError) && (
+              <Card className="border-sky-200 bg-sky-50 shadow-sm">
+                <CardContent className="p-5 space-y-3 text-sm">
+                  <p className="font-semibold text-sky-800">🗣 Prononciation</p>
+                  {pronunciationLoading && (
+                    <p className="flex items-center gap-2 text-xs text-sky-700">
+                      <span className="h-3 w-3 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
+                      Analyse de votre prononciation…
+                    </p>
+                  )}
+                  {pronunciationError && <p className="text-xs text-rose-700">{pronunciationError}</p>}
+                  {pronunciation && pronunciation.no_speech && (
+                    <p className="text-slate-700">{pronunciation.summary}</p>
+                  )}
+                  {pronunciation && !pronunciation.no_speech && (
+                    <>
+                      <div className="grid grid-cols-2 gap-2">
+                        {[
+                          { label: "Prononciation", val: pronunciation.score },
+                          { label: "Intelligibilité", val: pronunciation.intelligibility },
+                        ].map(({ label, val }) => (
+                          <div key={label} className="rounded-xl bg-white/70 p-3 text-center">
+                            <p className="text-[10px] font-semibold uppercase text-slate-400">{label}</p>
+                            <p className="mt-0.5 text-2xl font-bold text-slate-900">{val}</p>
+                            <p className="text-[10px] text-slate-400">/ 10</p>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-slate-700">{pronunciation.summary}</p>
+                      {pronunciation.issues.length > 0 && (
+                        <div className="rounded-xl bg-white/70 p-3 space-y-2">
+                          <p className="text-xs font-semibold uppercase text-slate-400">À travailler</p>
+                          {pronunciation.issues.map((issue, index) => (
+                            <div key={`pr-${index}`} className="space-y-0.5">
+                              <p className="text-slate-800">
+                                <span className="font-semibold">« {issue.word} »</span> — {issue.problem}
+                              </p>
+                              <p className="text-xs text-slate-600">Conseil : {issue.tip}</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {pronunciation.strengths.length > 0 && (
+                        <p className="text-xs text-emerald-700">Points forts : {pronunciation.strengths.join(" · ")}</p>
+                      )}
+                    </>
+                  )}
                 </CardContent>
               </Card>
             )}

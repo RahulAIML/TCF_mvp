@@ -576,6 +576,7 @@ class TcfConversationRequest(BaseModel):
   session_id: str | None = None
   session_topic: str | None = None
   examiner_name: str | None = None
+  examiner_role: str | None = None
 
 
 class TcfConversationResponse(BaseModel):
@@ -583,6 +584,8 @@ class TcfConversationResponse(BaseModel):
   audio_url: str | None = None
   session_topic: str | None = None
   examiner_name: str | None = None
+  examiner_role: str | None = None
+  scenario_card: str | None = None
 
 
 class TcfSpeakingOpeningRequest(BaseModel):
@@ -606,6 +609,22 @@ class TcfSpeakingEvaluationResponse(BaseModel):
   feedback: List[str]
   improved_response: str
   cefr_level: str | None = None
+
+
+class TcfPronunciationIssue(BaseModel):
+  word: str
+  problem: str
+  tip: str
+
+
+class TcfSpeakingPronunciationResponse(BaseModel):
+  score: int = Field(ge=0, le=10)
+  intelligibility: int = Field(ge=0, le=10)
+  summary: str
+  issues: List[TcfPronunciationIssue] = Field(default_factory=list)
+  strengths: List[str] = Field(default_factory=list)
+  turns_assessed: int = 0
+  no_speech: bool = False
 
 
 # ── Learn Module ────────────────────────────────────────────────────────────

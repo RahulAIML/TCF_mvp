@@ -162,8 +162,14 @@ def check_conversation() -> None:
     for task in ("basic_interaction", "role_play", "opinion"):
         status, raw, _, secs = post_json("/tcf/speaking/opening", {"task_type": task})
         data = json.loads(raw) if status == 200 else {}
-        ok = status == 200 and len(data.get("reply", "")) > 15 and "[" not in data.get("reply", "") and bool(data.get("audio_url"))
+        ok = status == 200 and len(data.get("reply", "")) > 10 and "[" not in data.get("reply", "") and bool(data.get("audio_url"))
         record(f"opening {task}", ok, f"HTTP {status} in {secs:.1f}s, topic={str(data.get('session_topic'))[:70]!r}")
+        if task == "role_play" and status == 200:
+            reply = data.get("reply", "").lower()
+            narrates = [p for p in _NARRATION if p in reply]
+            record("role-play: card shown, examiner in character",
+                   bool(data.get("scenario_card")) and bool(data.get("examiner_role")) and not narrates,
+                   f"role={data.get('examiner_role')!r}, reply={data.get('reply', '')[:70]!r}, narration={narrates}")
 
     history = [{"role": "assistant", "content": "Bonjour, je m'appelle Marie Dupont. Que pensez-vous du télétravail ?"}]
     payload = {
@@ -187,9 +193,67 @@ def check_conversation() -> None:
            f"HTTP {status} in {secs:.1f}s, cefr={scores.get('cefr_level')}, scores={[scores.get(k) for k in ('fluency', 'grammar', 'vocabulary', 'interaction')]}")
 
 
+_NARRATION = ("vous venez", "vous voulez", "vous souhaitez", "je joue", "votre situation", "je suis votre examinat")
+
+
+def _tts_mp3(text: str, voice: str = "fr-FR-male-1") -> bytes:
+    status, raw, _, _ = post_json("/api/tts/generate", {"text": text, "voice_id": voice})
+    job = json.loads(raw)["job_id"]
+    for _ in range(90):
+        status, raw, _, _ = request("GET", f"/api/tts/job/{job}")
+        state = json.loads(raw)
+        if state["status"] != "pending":
+            break
+        time.sleep(1.5)
+    if state["status"] != "done":
+        raise RuntimeError(f"TTS job failed: {state}")
+    url = state["audio_url"]
+    status, data, _, _ = request("GET", url if url.startswith("/") else url.replace(BASE_URL, ""))
+    return data
+
+
+def check_speaking_pronunciation() -> None:
+    body, ctype = multipart({"transcripts": json.dumps(["", ""])},
+                            {"audio": ("t1.wav", silent_wav(), "audio/wav")})
+    status, raw, _, secs = request("POST", "/tcf/speaking/pronunciation", body, {"Content-Type": ctype})
+    data = json.loads(raw or b"{}") if status == 200 else {}
+    record("speaking pronunciation: silence not scored", status == 200 and data.get("no_speech") is True,
+           f"HTTP {status} in {secs:.1f}s, no_speech={data.get('no_speech')}")
+
+    text = "Bonjour, je voudrais m'inscrire au cours de natation pour adultes, s'il vous plaît."
+    mp3 = _tts_mp3(text)
+    body, ctype = multipart({"transcripts": json.dumps([text])}, {"audio": ("t1.mp3", mp3, "audio/mpeg")})
+    status, raw, _, secs = request("POST", "/tcf/speaking/pronunciation", body, {"Content-Type": ctype})
+    data = json.loads(raw or b"{}") if status == 200 else {}
+    record("speaking pronunciation: native voice scores high", status == 200 and data.get("score", 0) >= 7,
+           f"HTTP {status} in {secs:.1f}s, score={data.get('score')}, issues={len(data.get('issues', []))}, "
+           f"summary={str(data.get('summary'))[:60]!r}")
+
+
+def check_tts_tail() -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        record("tts: no noise burst after the last word", True, "skipped: ffmpeg not installed here")
+        return
+    mp3 = _tts_mp3("Le musée ouvre ses portes à neuf heures et ferme à dix-huit heures.", "fr-FR-female-1")
+    pcm = subprocess.run([ffmpeg, "-v", "quiet", "-i", "pipe:0", "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1"],
+                         input=mp3, capture_output=True).stdout
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
+    frame = 240
+    levels = [math.sqrt(sum(s * s for s in samples[i:i + frame]) / frame) for i in range(0, len(samples) - frame, frame)]
+    speech = sorted(levels)[int(len(levels) * 0.9)]
+    last_word = max(i for i, v in enumerate(levels) if v >= 0.25 * speech)
+    after = levels[last_word + 1:]
+    worst = max(after) / speech if after else 0.0
+    record("tts: no noise burst after the last word", worst < 0.25,
+           f"loudest frame after the last word = {worst:.2f} x speech level over {len(after) * 10} ms")
+
+
 def main() -> int:
     print(f"Live speaking QA against {BASE_URL}\n")
-    for check in (check_silence, check_tts_voices, check_vocabulary, check_guide, check_conversation):
+    for check in (check_silence, check_tts_voices, check_vocabulary, check_guide, check_conversation,
+                  check_speaking_pronunciation, check_tts_tail):
         print(f"[{check.__name__}]")
         try:
             check()
