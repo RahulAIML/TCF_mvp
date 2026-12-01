@@ -15,6 +15,7 @@ import os
 import random
 import re
 import threading
+import time
 import unicodedata
 from collections import OrderedDict, deque
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
@@ -47,6 +48,7 @@ READING_LEVEL_RANGES: Dict[str, Tuple[int, int]] = {
 }
 
 MAX_ATTEMPTS = 5  # quality checks (blind guess, stems) reject more drafts
+READING_TIME_BUDGET = float(os.getenv("READING_TIME_BUDGET", "40"))  # seconds before a style-only miss is served
 STEMS = answer_quality.StemHistory(window=30)
 QUIZ_MAX_FLAGGED = 2  # a 10-question quiz is redone if more items than this are guessable or lopsided
 
@@ -433,7 +435,15 @@ def produce_reading_question(level: str, question_number: Optional[int] = None) 
     focus = answer_quality.next_focus(f"reading:{level}", level)
     names = answer_quality.NAMES.pair()
     stem_bucket = f"reading:{level}"
+    # A draft that is correct and well formed but fails only a style check (a repeated question stem, options of
+    # uneven length, or an answer guessable without the text) is kept. Once READING_TIME_BUDGET seconds have
+    # passed it is served rather than making the student wait through every remaining attempt: five rejected
+    # C2 drafts in a row took 100 s, past the point where the page gives up.
+    began = time.monotonic()
+    fallback: Optional[TcfExamQuestion] = None
     for _ in range(MAX_ATTEMPTS):
+        if fallback is not None and time.monotonic() - began > READING_TIME_BUDGET:
+            break
         prompt = build_reading_prompt(level, qnum, target_letter, _registry.recent_topics(f"q:{level}"),
                                       focus, STEMS.recent(stem_bucket), names)
         try:
@@ -443,29 +453,35 @@ def produce_reading_question(level: str, question_number: Optional[int] = None) 
             if words < max(5, int(low * 0.5)) or words > int(high * 1.8):
                 raise ValueError(f"text length {words} words is outside the {level} range")
             block = _validate_choice_block(payload, target_letter)
-            reason = STEMS.problem(stem_bucket, block["question"]) or answer_quality.option_problem(
-                level, block["question"], [_strip_prefix(o) for o in block["options"]],
-                LETTERS.index(block["correct_answer"]), _llm_json,
-            )
-            if reason:
-                raise ValueError(reason)
             question = TcfExamQuestion.model_validate({
                 "text": text,
                 **block,
                 "question_type": spec["question_type"],
             })
-            if not _registry.check_and_register(f"q:{level}", text, str(payload.get("topic", ""))):
-                raise ValueError("duplicate or near-duplicate text")
             problems = quality_guard.item_problems(
                 level, question.options, question.correct_answer, question.explanation, text, question.question,
             )
             if problems:
                 raise ValueError("; ".join(problems))
+            if not _registry.check_and_register(f"q:{level}", text, str(payload.get("topic", ""))):
+                raise ValueError("duplicate or near-duplicate text")
+            style = STEMS.problem(stem_bucket, block["question"]) or answer_quality.option_problem(
+                level, block["question"], [_strip_prefix(o) for o in block["options"]],
+                LETTERS.index(block["correct_answer"]), _llm_json,
+            )
+            if style:
+                if fallback is None:
+                    fallback = question
+                raise ValueError(style)
             STEMS.record(stem_bucket, block["question"])
             return question
         except Exception as error:  # noqa: BLE001 - every failure triggers a fresh attempt
             last_error = error
             logger.info("Reading %s attempt failed: %s", level, error)
+    if fallback is not None:
+        logger.info("Reading %s: serving a correct draft after %.0fs (%s)", level, time.monotonic() - began, last_error)
+        STEMS.record(stem_bucket, fallback.question)
+        return fallback
     raise RuntimeError(f"Reading question generation failed for {level}: {last_error}") from last_error
 
 

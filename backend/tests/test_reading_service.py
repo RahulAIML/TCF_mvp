@@ -295,3 +295,30 @@ def test_guest_can_submit_reading_exam(client):
     })
     assert r.status_code == 200, r.text
     assert r.json()["score"] == 1 and r.json()["attempted"] == 1
+
+
+# ── A slow run of style-only rejections never leaves the student waiting ─────
+
+def test_a_correct_draft_is_served_when_every_attempt_fails_only_a_style_check(fresh_state, monkeypatch):
+    monkeypatch.setattr(rs.answer_quality, "option_problem", lambda *a, **k: "answer guessable without the text")
+    question = rs.produce_reading_question("C2")
+    assert question.text and len(question.options) == 4
+    assert len(fresh_state.prompts) == rs.MAX_ATTEMPTS, "it still tried for a draft that passes every check"
+
+
+def test_after_the_time_budget_the_correct_draft_is_served_without_more_attempts(fresh_state, monkeypatch):
+    monkeypatch.setattr(rs.answer_quality, "option_problem", lambda *a, **k: "options of uneven length")
+    monkeypatch.setattr(rs, "READING_TIME_BUDGET", 0.0)
+    rs.produce_reading_question("C2")
+    assert len(fresh_state.prompts) == 1
+
+
+def test_a_draft_with_a_real_error_is_never_served(fresh_state, monkeypatch):
+    monkeypatch.setattr(rs.quality_guard, "item_problems", lambda *a, **k: ["explanation contradicts the answer"])
+    with pytest.raises(RuntimeError):
+        rs.produce_reading_question("C2")
+
+
+def test_a_draft_that_passes_every_check_is_served_at_once(fresh_state):
+    rs.produce_reading_question("C2")
+    assert len(fresh_state.prompts) == 1
