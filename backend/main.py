@@ -1,3 +1,4 @@
+import asyncio
 import os
 import threading
 import time
@@ -30,6 +31,7 @@ from routers.mcp_routes import McpOpenCorsMiddleware, router as mcp_router
 
 load_dotenv()
 memory_guard.tune_allocator()
+DB_INIT_TIMEOUT = float(os.getenv("DB_INIT_TIMEOUT", "45"))
 
 app = FastAPI(title="TCF Canada API", version="0.1.0")
 
@@ -182,9 +184,27 @@ def _warm_in_background() -> None:
 
 @app.on_event("startup")
 async def on_startup() -> None:
-  # init_db talks to Postgres. Do it off the event loop so the process can answer health checks.
-  import anyio
-  await anyio.to_thread.run_sync(init_db)
+  # init_db talks to Postgres. Do it off the event loop, and never let it keep the port closed: if it is still
+  # running after DB_INIT_TIMEOUT seconds, start serving anyway and let it finish in the background.
+  loop = asyncio.get_running_loop()
+  began = time.time()
+  print("[boot] database setup starting", flush=True)
+  init = loop.run_in_executor(None, init_db)
+
+  def _report(done: "asyncio.Future") -> None:
+    error = done.exception() if not done.cancelled() else None
+    if error is not None:
+      print(f"[db] init_db failed: {error!r}", flush=True)
+    else:
+      print(f"[boot] database setup finished in {time.time() - began:.1f}s", flush=True)
+
+  init.add_done_callback(_report)
+  try:
+    await asyncio.wait_for(asyncio.shield(init), timeout=DB_INIT_TIMEOUT)
+  except asyncio.TimeoutError:
+    print(f"[db] init_db has not finished after {DB_INIT_TIMEOUT:.0f}s; serving anyway", flush=True)
+  except Exception:  # noqa: BLE001 - already reported above; the health endpoints must still answer
+    pass
   # Do not generate questions on the startup thread. A burst of model and ffmpeg work at boot
   # has been restarting the instance (instant 502s from the proxy).
   threading.Thread(target=_warm_in_background, name="pregen-warm", daemon=True).start()

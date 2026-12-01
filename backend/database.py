@@ -34,6 +34,42 @@ def get_db() -> Generator:
     db.close()
 
 
+def run_postgres_migrations(db_engine) -> None:
+  """
+  Bring an older Postgres database up to date without ever waiting on a lock.
+
+  ALTER TABLE needs an exclusive lock. Run at every start with no time limit, it queued behind requests that were
+  still in flight, which froze the running server and the new one together (the new one never opened its port).
+  Now each change runs only when it is needed (read from the catalog, which takes no table lock), in its own short
+  transaction, and gives up after MIGRATION_LOCK_TIMEOUT instead of waiting.
+  """
+  lock_timeout = os.getenv("MIGRATION_LOCK_TIMEOUT", "5s")
+  steps = [
+    (
+      "widen stored_audio.script_key",
+      "SELECT 1 FROM information_schema.columns WHERE table_name = 'stored_audio' "
+      "AND column_name = 'script_key' AND data_type <> 'text'",
+      script_key_migration_sql("postgresql"),
+    ),
+    (
+      "add users.name",
+      "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns "
+      "WHERE table_name = 'users' AND column_name = 'name')",
+      "ALTER TABLE users ADD COLUMN name VARCHAR(100)",
+    ),
+  ]
+  for label, needed_sql, alter_sql in steps:
+    try:
+      with db_engine.begin() as conn:
+        conn.execute(text(f"SET LOCAL lock_timeout = '{lock_timeout}'"))
+        if conn.execute(text(needed_sql)).first() is None:
+          continue
+        conn.execute(text(alter_sql))
+        print(f"[db] migration applied: {label}", flush=True)
+    except Exception as error:  # noqa: BLE001 - a busy table must not stop the server from starting
+      print(f"[db] migration '{label}' skipped: {error}", flush=True)
+
+
 def init_db() -> None:
   from models import (
     ExamAttempt, ListeningAttempt, User, WritingSession, TcfWritingSession,
@@ -43,31 +79,7 @@ def init_db() -> None:
   )
 
   Base.metadata.create_all(bind=engine)
-
-  # Add columns and tables that were introduced after the initial database creation.
-  # create_all does not widen an existing column, so Postgres keeps VARCHAR(64) until this ALTER.
-  migrations = [
-    script_key_migration_sql(engine.dialect.name),
-    "ALTER TABLE users ADD COLUMN IF NOT EXISTS name VARCHAR(100)",
-    """
-    CREATE TABLE IF NOT EXISTS tts_audio_history (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER REFERENCES users(id),
-      audio_url VARCHAR(500) NOT NULL,
-      voice_id VARCHAR(50) NOT NULL,
-      voice_label VARCHAR(100) NOT NULL,
-      text_preview VARCHAR(200) NOT NULL,
-      created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT (NOW() AT TIME ZONE 'utc')
-    )
-    """,
-  ]
-  with engine.begin() as conn:
-    for sql in migrations:
-      if not sql:
-        continue
-      try:
-        conn.execute(text(sql))
-      except Exception:
-        pass  # SQLite / syntax difference — skip gracefully
+  if engine.dialect.name == "postgresql":
+    run_postgres_migrations(engine)
   import audio_store
   audio_store.forget_pitched_audio()
