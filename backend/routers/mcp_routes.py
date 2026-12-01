@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.concurrency import run_in_threadpool
 
 import mcp_server
 import mcp_tokens
@@ -76,7 +77,8 @@ def _json(status: int, body, headers: dict | None = None) -> JSONResponse:
 async def _mcp_post(request: Request, db: Session):
   auth = request.headers.get("authorization", "")
   raw = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-  found = mcp_tokens.find_token(db, raw)
+  # The database is synchronous: on the event loop it would stall every other request (one worker).
+  found = await run_in_threadpool(mcp_tokens.find_token, db, raw)
   if not found:
     # Unknown, revoked, or its owner was removed: the same answer.
     return _json(401, mcp_server.rpc_error(None, -32001, "Missing or invalid token"),
@@ -97,7 +99,7 @@ async def _mcp_post(request: Request, db: Session):
   except Exception:
     return _json(400, mcp_server.rpc_error(None, -32700, "Parse error"))
 
-  mcp_tokens.touch(db, token)
+  await run_in_threadpool(mcp_tokens.touch, db, token)
   ctx = mcp_server.McpContext(
     user_id=user.id, email=user.email, token_id=token.id, token_name=token.name,
     base_url=public_base_url(request), session_factory=SessionLocal,
@@ -138,7 +140,7 @@ async def mcp_get_slash():
 
 
 @router.get("/mcp/audio/{file_name}")
-async def mcp_audio(file_name: str, exp: str = "", sig: str = ""):
+def mcp_audio(file_name: str, exp: str = "", sig: str = ""):
   """Download an MP3 through the signed link a tool returned. The signature is bound to the file and its expiry."""
   if not mcp_server.verify_download(file_name, exp, sig):
     raise HTTPException(status_code=403, detail="This link is invalid or has expired.")
@@ -156,7 +158,7 @@ class CreateTokenRequest(BaseModel):
 
 
 @router.get("/api/mcp/info")
-async def mcp_info(request: Request, _user: User = Depends(get_current_user)) -> dict:
+def mcp_info(request: Request, _user: User = Depends(get_current_user)) -> dict:
   base = public_base_url(request)
   return {
     "mcp_url": f"{base}/mcp",
@@ -168,12 +170,12 @@ async def mcp_info(request: Request, _user: User = Depends(get_current_user)) ->
 
 
 @router.get("/api/mcp/tokens")
-async def list_tokens(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
+def list_tokens(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
   return {"tokens": mcp_tokens.list_tokens(db, user)}
 
 
 @router.post("/api/mcp/tokens", status_code=201)
-async def create_token(payload: CreateTokenRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
+def create_token(payload: CreateTokenRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
   """Create a token. It is returned here ONCE; only its hash is kept."""
   try:
     raw, view = mcp_tokens.create_token(db, user, payload.name)
@@ -183,7 +185,7 @@ async def create_token(payload: CreateTokenRequest, user: User = Depends(get_cur
 
 
 @router.delete("/api/mcp/tokens/{token_id}", status_code=204)
-async def revoke_token(token_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> Response:
+def revoke_token(token_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> Response:
   if not mcp_tokens.revoke_token(db, user, token_id):
     raise HTTPException(status_code=404, detail="Token not found.")
   return Response(status_code=204)

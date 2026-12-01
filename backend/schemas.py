@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Dict, List, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 AnswerOption = Literal["A", "B", "C", "D"]
 ExamQuestionType = Literal[
@@ -296,7 +296,7 @@ class SubmitListeningExamResponse(BaseModel):
 
 
 class ExplainTextRequest(BaseModel):
-  text: str = Field(min_length=1)
+  text: str = Field(min_length=1, max_length=4000)
 
 
 class ExplainTextResponse(BaseModel):
@@ -307,7 +307,8 @@ class ExplainTextResponse(BaseModel):
 
 
 class SignupRequest(BaseModel):
-  email: str = Field(min_length=5, max_length=255)
+  # A new account needs a real address. (Login stays lenient: older accounts were created before this check.)
+  email: EmailStr = Field(max_length=255)
   password: str = Field(min_length=8, max_length=128)
   name: str | None = Field(default=None, max_length=100)
 
@@ -315,6 +316,15 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
   email: str = Field(min_length=5, max_length=255)
   password: str = Field(min_length=8, max_length=128)
+
+  @field_validator("email")
+  @classmethod
+  def _looks_like_an_address(cls, value: str) -> str:
+    # Not EmailStr: accounts made before signup validated emails must still be able to sign in.
+    value = value.strip()
+    if value.count("@") != 1 or any(ch.isspace() for ch in value) or value.startswith("@") or value.endswith("@"):
+      raise ValueError("Enter a valid email address.")
+    return value
 
 
 class UserResponse(BaseModel):
@@ -514,10 +524,10 @@ TcfWritingTranslationDirection = Literal["fr-en", "en-fr"]
 
 
 class TcfWritingAssistantRequest(BaseModel):
-  message: str = Field(min_length=1)
+  message: str = Field(min_length=1, max_length=8000)
   action: TcfWritingAssistantAction
   direction: TcfWritingTranslationDirection | None = None
-  context: str | None = None
+  context: str | None = Field(default=None, max_length=4000)
 
 
 class TcfWritingAssistantResponse(BaseModel):
@@ -654,7 +664,7 @@ class LearnExercise(BaseModel):
 
 
 class LearnAnalyzeRequest(BaseModel):
-  text: str = Field(min_length=10)
+  text: str = Field(min_length=10, max_length=30000)
   source_type: LearnSourceType = "text"
 
 

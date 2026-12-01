@@ -33,7 +33,19 @@ load_dotenv()
 memory_guard.tune_allocator()
 DB_INIT_TIMEOUT = float(os.getenv("DB_INIT_TIMEOUT", "45"))
 
-app = FastAPI(title="TCF Canada API", version="0.1.0")
+def _flag(name: str) -> bool:
+  return os.getenv(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+# The interactive docs and the schema list every route and field: off in production unless EXPOSE_API_DOCS=1.
+_DOCS_ON = _flag("EXPOSE_API_DOCS")
+app = FastAPI(
+  title="TCF Canada API",
+  version="0.1.0",
+  docs_url="/docs" if _DOCS_ON else None,
+  redoc_url="/redoc" if _DOCS_ON else None,
+  openapi_url="/openapi.json" if _DOCS_ON else None,
+)
 
 AUDIO_DIR = Path(__file__).resolve().parent / "data" / "audio"
 AUDIO_DIR.mkdir(parents=True, exist_ok=True)
@@ -220,7 +232,14 @@ async def on_startup() -> None:
 
 
 @app.get("/api/pregen/stats")
-def pregen_stats() -> dict:
+def pregen_stats(request: Request) -> dict:
+  """Pool sizes. Closed unless EXPOSE_PREGEN_STATS=1 or the request carries the ADMIN_TOKEN (X-Admin-Token)."""
+  import hmac
+  admin = os.getenv("ADMIN_TOKEN", "")
+  supplied = request.headers.get("x-admin-token", "")
+  allowed = _flag("EXPOSE_PREGEN_STATS") or bool(admin and hmac.compare_digest(admin.encode(), supplied.encode()))
+  if not allowed:
+    raise HTTPException(status_code=404, detail="Not found")
   return pregen_pool.all_stats()
 
 
