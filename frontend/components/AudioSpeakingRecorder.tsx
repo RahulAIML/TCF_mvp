@@ -29,6 +29,8 @@ interface AudioSpeakingRecorderProps {
   isDisabled?: boolean;
   hideButton?: boolean;
   onTranscript: (transcript: string) => void;
+  /** The recorded audio of a turn that produced speech, for pronunciation feedback at the end. */
+  onRecording?: (blob: Blob, transcript: string) => void;
   onError?: (message: string) => void;
   onListeningChange?: (listening: boolean) => void;
 }
@@ -42,6 +44,7 @@ const AudioSpeakingRecorder = forwardRef<
     isDisabled = false,
     hideButton = false,
     onTranscript,
+    onRecording,
     onError,
     onListeningChange,
   },
@@ -68,6 +71,7 @@ const AudioSpeakingRecorder = forwardRef<
         const result = await transcribeRecording(blob, language);
         const text = result.transcript.trim();
         if (text) {
+          onRecording?.(blob, text);
           onTranscript(text);
         } else {
           onError?.(result.message ?? "Aucune parole détectée. Parlez plus près du micro et réessayez.");
@@ -80,7 +84,7 @@ const AudioSpeakingRecorder = forwardRef<
         setIsTranscribing(false);
       }
     },
-    [language, onTranscript, onError]
+    [language, onTranscript, onRecording, onError]
   );
 
   const startRecording = useCallback(async () => {

@@ -2,11 +2,13 @@ import { API_BASE_URL, authHeaders, friendlyErrorMessage, friendlyNetworkError, 
 import { extensionForMime, isSilentRecording, NO_SPEECH_MESSAGE } from "@/lib/audio-mime";
 import type {
   PronunciationEvalResult,
+  RecordedTurn,
   TcfConversationRequest,
   TcfConversationResponse,
   TcfSpeakingEvaluationRequest,
   TcfSpeakingEvaluationResponse,
   TcfSpeakingOpeningRequest,
+  TcfSpeakingPronunciationResult,
   TranscriptionResult,
   VocabularyItem,
 } from "@/types/tcf-speaking";
@@ -155,8 +157,15 @@ export async function fetchSpeakingOpening(payload: TcfSpeakingOpeningRequest): 
   return parseResponse<TcfConversationResponse>(res);
 }
 
+export interface SessionMeta {
+  session_topic?: string | null;
+  examiner_name?: string | null;
+  examiner_role?: string | null;
+  scenario_card?: string | null;
+}
+
 export interface ConversationStreamHandlers {
-  onMeta?: (meta: { session_topic?: string | null; examiner_name?: string | null }) => void;
+  onMeta?: (meta: SessionMeta) => void;
   onToken?: (token: string) => void;
   onReply?: (reply: string) => void;
   onAudio?: (audioUrl: string | null) => void;
@@ -168,7 +177,7 @@ export async function streamConversation(
   handlers: ConversationStreamHandlers,
 ): Promise<void> {
   await streamEvents("/tcf/conversation/stream", { body: JSON.stringify(payload), json: true }, (event) => {
-    if (event.type === "meta") handlers.onMeta?.(event as { session_topic?: string; examiner_name?: string });
+    if (event.type === "meta") handlers.onMeta?.(event as SessionMeta);
     else if (event.type === "token") handlers.onToken?.(String(event.token ?? ""));
     else if (event.type === "reply") handlers.onReply?.(String(event.reply ?? ""));
     else if (event.type === "audio") handlers.onAudio?.((event.audio_url as string | null) ?? null);
@@ -221,4 +230,32 @@ export async function generateVocabularySet(params: {
   const data = await parseResponse<{ words: VocabularyItem[] }>(res);
   if (!data.words?.length) throw new Error("No vocabulary could be generated. Please try again.");
   return data.words;
+}
+
+/** Pronunciation of the candidate's recorded turns, judged from the audio. Silent turns are never uploaded. */
+export async function assessSpeakingPronunciation(turns: RecordedTurn[]): Promise<TcfSpeakingPronunciationResult> {
+  const spoken: RecordedTurn[] = [];
+  for (const turn of turns) {
+    if (!(await isSilentRecording(turn.blob))) spoken.push(turn);
+  }
+  if (spoken.length === 0) {
+    return { score: 0, intelligibility: 0, summary: NO_SPEECH_MESSAGE, issues: [], strengths: [], turns_assessed: 0, no_speech: true };
+  }
+  const form = new FormData();
+  spoken.forEach((turn, index) => {
+    form.append("audio", turn.blob, `turn-${index + 1}.${extensionForMime(turn.blob.type)}`);
+  });
+  form.append("transcripts", JSON.stringify(spoken.map((t) => t.transcript)));
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE_URL}/tcf/speaking/pronunciation`, {
+      method: "POST",
+      headers: { ...authHeaders() },
+      body: form,
+      cache: "no-store",
+    });
+  } catch (err) {
+    throw friendlyNetworkError(err);
+  }
+  return parseResponse<TcfSpeakingPronunciationResult>(res);
 }

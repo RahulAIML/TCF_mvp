@@ -15,6 +15,7 @@ export interface TcfConversationRequest {
   session_id?: string;
   session_topic?: string;
   examiner_name?: string;
+  examiner_role?: string;
 }
 
 export interface TcfConversationResponse {
@@ -22,6 +23,30 @@ export interface TcfConversationResponse {
   audio_url?: string | null;
   session_topic?: string | null;
   examiner_name?: string | null;
+  examiner_role?: string | null;
+  /** Shown to the candidate: the situation (Task 2) or the debate question (Task 3). */
+  scenario_card?: string | null;
+}
+
+export interface TcfPronunciationIssue {
+  word: string;
+  problem: string;
+  tip: string;
+}
+
+export interface TcfSpeakingPronunciationResult {
+  score: number;
+  intelligibility: number;
+  summary: string;
+  issues: TcfPronunciationIssue[];
+  strengths: string[];
+  turns_assessed: number;
+  no_speech: boolean;
+}
+
+export interface RecordedTurn {
+  blob: Blob;
+  transcript: string;
 }
 
 export interface TcfSpeakingOpeningRequest {

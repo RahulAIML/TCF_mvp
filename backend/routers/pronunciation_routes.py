@@ -193,9 +193,7 @@ def _guide_audio(word: str, language: str) -> Optional[Tuple[bytes, str]]:
     except Exception as exc:
         logger.warning("ElevenLabs failed for %r: %s", word, exc)
     if result is None:
-        wav_bytes = GeminiService.generate_tts(text=word, language=language)
-        if wav_bytes:
-            result = (wav_bytes, "audio/wav")
+        result = GeminiService.generate_tts(text=word, language=language)
     if result is not None:
         with _guide_lock:
             _guide_cache[key] = result

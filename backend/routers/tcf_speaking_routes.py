@@ -1,7 +1,7 @@
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Iterator
+from typing import Iterator, List
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -17,6 +17,7 @@ from schemas import (
   TcfSpeakingEvaluationRequest,
   TcfSpeakingEvaluationResponse,
   TcfSpeakingOpeningRequest,
+  TcfSpeakingPronunciationResponse,
 )
 from speaking_pregen import take_opening
 from tcf_ai_service import (
@@ -78,6 +79,7 @@ def post_conversation(
         session_id=payload.session_id,
         session_topic=payload.session_topic,
         examiner_name=payload.examiner_name,
+        examiner_role=payload.examiner_role,
       )
   except Exception as error:
     logger.error("Speaking reply failed: %s", error)
@@ -99,7 +101,7 @@ def post_conversation_stream(
     try:
       if _is_opening(payload):
         opening = take_opening(payload.task_type, payload.mode or "practice", payload.hints, payload.session_id)
-        yield _sse({"type": "meta", "session_topic": opening.get("session_topic"), "examiner_name": opening.get("examiner_name")})
+        yield _sse({"type": "meta", **{k: opening.get(k) for k in ("session_topic", "examiner_name", "examiner_role", "scenario_card")}})
         yield _sse({"type": "token", "token": opening["reply"]})
         yield _sse({"type": "reply", "reply": opening["reply"]})
         yield _sse({"type": "audio", "audio_url": opening.get("audio_url")})
@@ -114,6 +116,7 @@ def post_conversation_stream(
           session_id=payload.session_id,
           session_topic=payload.session_topic,
           examiner_name=payload.examiner_name,
+          examiner_role=payload.examiner_role,
         ):
           if kind == "meta":
             yield _sse({"type": "meta", **value})
@@ -198,6 +201,49 @@ def post_speaking_evaluation_stream(
     yield "data: [DONE]\n\n"
 
   return StreamingResponse(_events(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+MAX_PRONUNCIATION_TURNS = 8
+
+
+@router.post("/speaking/pronunciation", response_model=TcfSpeakingPronunciationResponse)
+async def post_speaking_pronunciation(
+  audio: List[UploadFile] = File(...),
+  transcripts: str = Form(default="[]"),
+  _user: User = Depends(get_optional_user)
+) -> TcfSpeakingPronunciationResponse:
+  """
+  Pronunciation of the candidate's recorded turns, judged from the AUDIO (not the transcript).
+  `transcripts` is a JSON list aligned with the uploaded files; silent turns are skipped.
+  """
+  if not audio:
+    raise HTTPException(status_code=400, detail="Aucun enregistrement reçu.")
+  if len(audio) > MAX_PRONUNCIATION_TURNS:
+    audio = audio[-MAX_PRONUNCIATION_TURNS:]
+  try:
+    texts = json.loads(transcripts or "[]")
+    if not isinstance(texts, list):
+      raise ValueError
+  except ValueError:
+    raise HTTPException(status_code=400, detail="Transcriptions invalides.")
+  texts = [str(t) for t in texts][-len(audio):]
+  texts += [""] * (len(audio) - len(texts))
+
+  turns = []
+  total = 0
+  for upload, text in zip(audio, texts):
+    data = await upload.read()
+    total += len(data)
+    if total > MAX_AUDIO_BYTES:
+      raise HTTPException(status_code=413, detail="Les enregistrements sont trop longs.")
+    turns.append((data, base_mime(upload.content_type, upload.filename), text))
+
+  try:
+    result = await run_in_threadpool(GeminiService.assess_speaking_pronunciation, turns)
+  except Exception as error:
+    logger.error("Speaking pronunciation failed: %s", error)
+    raise HTTPException(status_code=503, detail=_UNAVAILABLE) from error
+  return TcfSpeakingPronunciationResponse(**result)
 
 
 @router.post("/transcribe-audio")

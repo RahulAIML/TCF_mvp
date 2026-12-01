@@ -283,3 +283,90 @@ def test_the_padding_around_the_speech_is_true_silence_never_leftover_noise():
   assert report.burst_head_ms > 0 and report.burst_tail_ms > 0
   assert np.abs(y[: int(RATE * 0.05)]).max() == 0
   assert np.abs(y[-int(RATE * 0.05):]).max() == 0
+
+
+# ------------------- the shape measured on live Gemini TTS (Mario's "noise burst at the end") -------------------
+# Measured on 12 production MP3s, all 4 voices: last word -> 300-400 ms of steady hiss about 30 dB under the speech
+# (just above the old 3% "silence" line) -> a 40-60 ms broadband burst as loud as or louder than speech, often
+# clipping at 0 dBFS -> a short hiss tail. The old cleaner gave up after 3 quiet frames and only faded it.
+
+def hiss(ms, level=110):
+  return rng.standard_normal(int(RATE * ms / 1000)) * level
+
+
+def gemini_ending(burst_rms=7500, hiss_ms=350, tail_ms=50):
+  return np.concatenate([hiss(hiss_ms), noise_burst(50, rms=burst_rms), hiss(tail_ms)])
+
+
+def _after_last_word_max(y, speech_rms):
+  r = ac._frame_rms(y, RATE // 100)
+  last_word = int(np.max(np.nonzero(r >= 0.25 * speech_rms)[0]))
+  return float(r[last_word + 1:].max()) if last_word + 1 < len(r) else 0.0
+
+
+def test_gemini_burst_after_a_hiss_floor_is_removed():
+  speech = sentence()
+  noisy = np.concatenate([speech, gemini_ending()])
+  out, report = ac.clean_pcm(pcm(noisy), RATE)
+  y = samples(out)
+  assert report.changed and report.burst_tail_ms >= 40
+  assert _after_last_word_max(y, rms(speech)) < 0.25 * rms(speech)   # nothing loud after the last word
+  assert len(y) < len(noisy) - RATE * 0.3                              # the hiss plateau went too
+
+
+def test_gemini_burst_with_a_longer_hiss_tail_after_it_is_removed():
+  speech = sentence()
+  noisy = np.concatenate([speech, gemini_ending(hiss_ms=420, tail_ms=200)])
+  out, report = ac.clean_pcm(pcm(noisy), RATE)
+  assert report.burst_tail_ms >= 40
+  assert _after_last_word_max(samples(out), rms(speech)) < 0.25 * rms(speech)
+
+
+def test_clipping_burst_at_full_scale_is_removed():
+  speech = sentence()
+  noisy = np.clip(np.concatenate([speech, gemini_ending(burst_rms=20000)]), -32768, 32767)
+  out, report = ac.clean_pcm(pcm(noisy), RATE)
+  y = samples(out)
+  assert report.burst_tail_ms >= 40
+  assert _after_last_word_max(y, rms(speech)) < 0.25 * rms(speech)
+  assert np.abs(y).max() < 32000                                    # the clipped burst is not in the output
+
+
+def test_a_burst_and_hiss_before_the_first_word_are_removed():
+  speech = sentence()
+  noisy = np.concatenate([hiss(80), noise_burst(40, rms=7000), hiss(300), speech])
+  out, report = ac.clean_pcm(pcm(noisy), RATE)
+  assert report.burst_head_ms >= 30
+  r = ac._frame_rms(samples(out), RATE // 100)
+  first_word = int(np.min(np.nonzero(r >= 0.25 * rms(speech))[0]))
+  assert r[:first_word].max() < 0.25 * rms(speech)
+
+
+def test_a_short_voiced_last_word_after_a_pause_is_kept():
+  # "... Non." : a real one-syllable word after a 250 ms pause must survive the isolated-event rule.
+  x = np.concatenate([sentence(), hiss(250), vowel(170, f0=180, rms=3200), hiss(300)])
+  out, report = ac.clean_pcm(pcm(x), RATE)
+  assert report.burst_tail_ms == 0
+  r = ac._frame_rms(samples(out), RATE // 100)
+  assert (r[-40:] >= 0.5 * 3200).sum() >= 10    # the final vowel (~170 ms) is still at the end
+
+
+def test_a_short_voiced_last_word_followed_by_the_burst_keeps_the_word():
+  x = np.concatenate([sentence(), hiss(250), vowel(170, f0=180, rms=3200), gemini_ending()])
+  out, report = ac.clean_pcm(pcm(x), RATE)
+  assert report.burst_tail_ms >= 40
+  r = ac._frame_rms(samples(out), RATE // 100)
+  assert (r[-40:] >= 0.5 * 3200).sum() >= 10
+
+
+def test_pronunciation_guide_fallback_uses_the_cleaned_gemini_path(monkeypatch):
+  import gemini_service
+  calls = []
+
+  def fake_synth(text, voice_id):
+    calls.append((text, voice_id))
+    return {"data": b"ID3mp3", "extension": "mp3", "mime_type": "audio/mpeg", "provider": "gemini"}
+
+  monkeypatch.setattr(tts, "synthesize_gemini", fake_synth)
+  assert gemini_service.GeminiService.generate_tts("bonjour", "fr") == (b"ID3mp3", "audio/mpeg")
+  assert calls and calls[0][0] == "bonjour"
