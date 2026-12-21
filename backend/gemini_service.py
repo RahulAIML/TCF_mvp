@@ -164,9 +164,11 @@ class GeminiService:
         if not audio_data or not has_speech(audio_data, mime_type):
             return ""
         prompt = (
-            f"Transcribe the {_lang_name(language)} speech in this recording verbatim.\n"
-            f"- If there is no intelligible human speech (silence, background noise, breathing, music, "
-            f"a click), reply with exactly {NO_SPEECH_TOKEN} and nothing else.\n"
+            f"Transcribe the human speech in this recording verbatim. "
+            f"The expected language is {_lang_name(language)}, but if the speaker speaks another language "
+            f"or has an accent, still transcribe their actual spoken words in the language spoken.\n"
+            f"- Only if there is genuinely no intelligible human speech at all (pure silence, background noise, "
+            f"breathing, music, a click), reply with exactly {NO_SPEECH_TOKEN} and nothing else.\n"
             "- Never guess, complete or invent words that were not clearly spoken.\n"
             "- Return ONLY the transcribed text, no quotes, no commentary."
         )

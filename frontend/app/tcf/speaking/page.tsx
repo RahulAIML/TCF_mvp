@@ -57,6 +57,7 @@ export default function SpeakingPage() {
   const [transcript, setTranscript] = useState("");
   const [convState, setConvState] = useState<ConvState>("idle");
   const [error, setError] = useState("");
+  const [audioError, setAudioError] = useState("");
   const [evaluation, setEvaluation] = useState<TcfSpeakingEvaluationResponse | null>(null);
   const [timerKey, setTimerKey] = useState(0);
   const [timerActive, setTimerActive] = useState(false);
@@ -109,6 +110,10 @@ export default function SpeakingPage() {
   }, []);
   const openingRef = useRef<Partial<Record<TcfSpeakingTaskType, Promise<TcfConversationResponse>>>>({});
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const lastAudioUrlRef = useRef<string | null>(null);
+  const lastAudioOnEndedRef = useRef<(() => void) | undefined>(undefined);
+  const audioRetryTimerRef = useRef<number | null>(null);
+  const audioPlayTokenRef = useRef(0);
   const recorderRef = useRef<AudioSpeakingRecorderHandle | null>(null);
   const pendingEvaluateRef = useRef(false);
   const convStateRef = useRef<ConvState>("idle");
@@ -155,11 +160,20 @@ export default function SpeakingPage() {
   }, [taskType, prefetchOpening]);
 
   const stopAudio = useCallback(() => {
+    audioPlayTokenRef.current += 1;
+    if (audioRetryTimerRef.current !== null) {
+      window.clearTimeout(audioRetryTimerRef.current);
+      audioRetryTimerRef.current = null;
+    }
     if (audioRef.current) {
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
-      audioRef.current.src = "";
+      audioRef.current.removeAttribute("src");
+      audioRef.current.load();
     }
+    setAudioError("");
     if (convStateRef.current === "speaking") setConvState("idle");
     // If the user manually stops audio on the last exchange, the onended event
     // won't fire — trigger the pending evaluation directly from here.
@@ -322,21 +336,59 @@ export default function SpeakingPage() {
 
   const playAudio = useCallback((audioUrl: string, onEnded?: () => void) => {
     if (!audioRef.current) return;
+    if (audioRetryTimerRef.current !== null) {
+      window.clearTimeout(audioRetryTimerRef.current);
+      audioRetryTimerRef.current = null;
+    }
+    const token = ++audioPlayTokenRef.current;
+    lastAudioUrlRef.current = audioUrl;
+    lastAudioOnEndedRef.current = onEnded;
+    setAudioError("");
     setConvState("speaking");
-    audioRef.current.src = audioUrl;
-    audioRef.current.onended = () => {
-      setConvState("idle");
-      onEnded?.();
+
+    const attemptPlay = (attempt: number) => {
+      if (token !== audioPlayTokenRef.current || !audioRef.current) return;
+      const el = audioRef.current;
+      const sep = audioUrl.includes("?") ? "&" : "?";
+      const src = attempt === 0 ? audioUrl : audioUrl + sep + "retry=" + attempt;
+
+      const handleFail = () => {
+        if (token !== audioPlayTokenRef.current) return;
+        if (attempt < 2) {
+          audioRetryTimerRef.current = window.setTimeout(() => {
+            audioRetryTimerRef.current = null;
+            attemptPlay(attempt + 1);
+          }, (attempt + 1) * 600);
+          return;
+        }
+        setAudioError("Examiner audio could not be played.");
+        setConvState("idle");
+        onEnded?.();
+      };
+
+      el.onended = () => {
+        if (token !== audioPlayTokenRef.current) return;
+        setAudioError("");
+        setConvState("idle");
+        onEnded?.();
+      };
+      el.onerror = handleFail;
+      el.src = src;
+      el.load();
+      el.play().catch((err) => {
+        if (token !== audioPlayTokenRef.current) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        handleFail();
+      });
     };
-    audioRef.current.onerror = () => {
-      setConvState("idle");
-      onEnded?.();
-    };
-    audioRef.current.play().catch(() => {
-      setConvState("idle");
-      onEnded?.();
-    });
+
+    attemptPlay(0);
   }, []);
+
+  const retryAudio = useCallback(() => {
+    if (!lastAudioUrlRef.current) return;
+    playAudio(lastAudioUrlRef.current, lastAudioOnEndedRef.current);
+  }, [playAudio]);
 
   const startExaminer = useCallback(async () => {
     if (!taskType) {
@@ -386,6 +438,7 @@ export default function SpeakingPage() {
           }
         });
       } else {
+        setAudioError("Examiner audio is unavailable for this prompt.");
         setConvState("idle");
         if (handsFreeEnabled) {
           window.setTimeout(() => startListening(), 800);
@@ -736,6 +789,11 @@ export default function SpeakingPage() {
                       ⏹ Stop Audio
                     </Button>
                   )}
+                  {audioError && lastAudioUrlRef.current && convState !== "speaking" && (
+                    <Button variant="secondary" size="sm" onClick={retryAudio}>
+                      Retry Audio
+                    </Button>
+                  )}
                   {!handsFreeEnabled && isSessionActive && !evaluation && convState !== "speaking" && (
                     convState === "listening" ? (
                       <Button variant="secondary" size="sm" onClick={stopListening}>
@@ -761,6 +819,9 @@ export default function SpeakingPage() {
                   isDisabled={isRecorderDisabled}
                 />
 
+                {audioError && (
+                  <p className="text-xs text-amber-700">{audioError}</p>
+                )}
                 {isSessionActive && (
                   <p className="text-xs text-slate-400">{statusLabel}</p>
                 )}

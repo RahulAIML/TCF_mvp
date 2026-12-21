@@ -301,5 +301,10 @@ async def transcribe_audio(
     raise HTTPException(status_code=503, detail=_UNAVAILABLE) from exc
 
   if not transcript:
-    return {"transcript": "", "no_speech": True, "message": NO_SPEECH_MESSAGE}
+    spoken = await run_in_threadpool(has_speech, audio_data, mime)
+    msg = (
+      "La parole n'a pas pu être reconnue clairement. Parlez distinctement et vérifiez la langue sélectionnée."
+      if spoken else NO_SPEECH_MESSAGE
+    )
+    return {"transcript": "", "no_speech": True, "message": msg}
   return {"transcript": transcript, "no_speech": False}
