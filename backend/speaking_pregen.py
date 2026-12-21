@@ -15,6 +15,7 @@ import threading
 from collections import OrderedDict, deque
 from typing import Deque, Dict, List, Optional, Tuple
 
+import audio_store
 import content_bank
 import content_dedupe as dedupe
 import topic_bank
@@ -29,6 +30,7 @@ from tcf_ai_service import (
     role_play_card_and_role,
     role_play_opening_is_in_character,
     scenario_card_for,
+    speaking_reply_audio,
 )
 
 SPEAKING_TASK_TYPES = ("basic_interaction", "role_play", "opinion")
@@ -105,6 +107,19 @@ opening_pool = DurablePool(
 )
 
 
+def _ensure_opening_audio(opening: dict, session_id: Optional[str]) -> dict:
+    """Guarantee that an opening's audio URL points to an existing stored file; regenerate if missing."""
+    url = opening.get("audio_url")
+    if url and audio_store.available(str(url)):
+        return opening
+    reply_text = str(opening.get("reply") or "").strip()
+    if reply_text:
+        regenerated = speaking_reply_audio(reply_text, session_id, opening.get("examiner_name"))
+        if regenerated:
+            opening["audio_url"] = regenerated
+    return opening
+
+
 def take_opening(task_type: str, mode: str, hints: bool, session_id: Optional[str]) -> dict:
     """A ready session opening from the durable pool, else a new topic generated now."""
     learner = active_learner(session_id)
@@ -119,12 +134,21 @@ def take_opening(task_type: str, mode: str, hints: bool, session_id: Optional[st
             continue
         if topic:
             _remember_topic(task_type, topic, learner)
-        return dict(opening)
+        return _ensure_opening_audio(dict(opening), session_id)
     last_error: Exception | None = None
-    for _ in range(3):
+    for attempt in range(3):
         avoid = list(_recent_topics[task_type]) + content_bank.recent_labels(learner, "speaking_topic", 25)
         topic = topic_bank.speaking_topic(task_type, avoid)
-        if _topic_blocked(task_type, topic, learner):
+        if attempt < 2 and _topic_blocked(task_type, topic, learner):
+            # Try asking the model directly for a brand-new opening instead of falling through to offline.
+            try:
+                fresh = generate_tcf_speaking_opening(task_type, avoid)
+                served_topic = str(fresh.get("session_topic") or "")
+                if served_topic and not _topic_blocked(task_type, served_topic, learner):
+                    _remember_topic(task_type, served_topic, learner)
+                    return _ensure_opening_audio(dict(fresh), session_id)
+            except Exception as error:
+                last_error = error
             continue
         try:
             reply = generate_tcf_speaking_reply(
@@ -141,8 +165,8 @@ def take_opening(task_type: str, mode: str, hints: bool, session_id: Optional[st
             continue
         served_topic = str(reply.get("session_topic") or topic)
         _remember_topic(task_type, served_topic, learner)
-        return reply
-    # The model is down. A tracked template still lets the learner start, and it is not reused.
+        return _ensure_opening_audio(dict(reply), session_id)
+    # The model is down. A tracked template still lets the learner start, and still synthesizes audio if TTS is up.
     name, _title = random.choice(TCF_EXAMINER_NAMES)
     topic = topic_bank.speaking_topic(task_type, content_bank.recent_labels(learner, "speaking_topic", 40))
     _remember_topic(task_type, topic, learner)
@@ -150,15 +174,16 @@ def take_opening(task_type: str, mode: str, hints: bool, session_id: Optional[st
     if task_type == "role_play":
         # The candidate reads the situation card; the examiner only greets in character.
         card, role = role_play_card_and_role(topic)
-        return {
-            "reply": random.choice(GENERIC_ROLE_GREETINGS), "audio_url": None, "session_topic": topic,
+        greeting = random.choice(GENERIC_ROLE_GREETINGS)
+        return _ensure_opening_audio({
+            "reply": greeting, "audio_url": None, "session_topic": topic,
             "examiner_name": name, "examiner_role": role, "scenario_card": card,
-        }
+        }, session_id)
     reply = f"Bonjour, je m'appelle {name}, je suis votre examinateur aujourd'hui. {topic}"
-    return {
+    return _ensure_opening_audio({
         "reply": reply, "audio_url": None, "session_topic": topic, "examiner_name": name,
         "scenario_card": scenario_card_for(task_type, topic),
-    }
+    }, session_id)
 
 
 # ── Vocabulary ──────────────────────────────────────────────────────────────

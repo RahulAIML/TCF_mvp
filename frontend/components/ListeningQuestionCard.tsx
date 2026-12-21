@@ -241,11 +241,12 @@ export default function ListeningQuestionCard({
     const pullAudio = async (): Promise<string | undefined> => {
       if (!onRequestAudio) return undefined;
       for (let attempt = 0; attempt < 2; attempt++) {
+        const timeoutMs = attempt === 0 ? 45000 : 30000;
         try {
           const fetched = await Promise.race([
             onRequestAudio(question),
             new Promise<undefined>((_, reject) => {
-              window.setTimeout(() => reject(new Error("The audio is taking too long.")), 12000);
+              window.setTimeout(() => reject(new Error("The audio is taking too long.")), timeoutMs);
             }),
           ]);
           if (fetched) return fetched;
@@ -290,6 +291,10 @@ export default function ListeningQuestionCard({
     };
 
     let ready = await loadSrc(effectiveSrc);
+    if (!ready) {
+      const sep = effectiveSrc.includes("?") ? "&" : "?";
+      ready = await loadSrc(effectiveSrc + sep + "retry=1");
+    }
     // A pooled URL can 404 after a restart. Ask the server to synthesize this script again.
     if (!ready && onRequestAudio) {
       const fetched = await pullAudio();

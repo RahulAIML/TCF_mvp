@@ -70,6 +70,14 @@ _OPINION_QUESTIONS = [
     "Dans quelle mesure faut-il {action} ?",
 ]
 
+_OPINION_DOMAIN_FRAMES = [
+    "Dans le domaine de {domain} ({setting}), pensez-vous qu'il faille réformer les pratiques actuelles ?",
+    "À {city}, faut-il investir davantage dans {domain} {setting} ?",
+    "Selon vous, {domain} {setting} représente-t-il un progrès ou une contrainte pour les citoyens ?",
+    "Faut-il encadrer plus strictement {domain} {setting} ?",
+    "Comment faire évoluer {domain} {setting} pour mieux répondre aux besoins d'aujourd'hui ?",
+]
+
 _OPINION_ACTIONS = [
     "rendre les transports en commun gratuits le week-end",
     "limiter les voitures dans le centre-ville",
@@ -138,9 +146,16 @@ def speaking_topic(task_type: str, avoid: Iterable[str] = ()) -> str:
             city = random.choice(PLACES)
             topic = f"Parler de soi à propos de {domain}, en prenant appui sur la vie à {city}."
         else:
-            action = random.choice(_OPINION_ACTIONS)
-            pattern = random.choice(_OPINION_QUESTIONS)
-            topic = pattern.format(action=action, topic=action)
+            if random.random() < 0.4:
+                action = random.choice(_OPINION_ACTIONS)
+                pattern = random.choice(_OPINION_QUESTIONS)
+                topic = pattern.format(action=action, topic=action)
+            else:
+                domain = random.choice(DOMAINS)
+                setting = random.choice(SETTINGS)
+                city = random.choice(PLACES[:20])
+                frame = random.choice(_OPINION_DOMAIN_FRAMES)
+                topic = frame.format(domain=domain, setting=setting, city=city)
         if topic.strip().lower() not in blocked:
             return topic
     return topic + f" ({random.randint(1000, 9999)})"

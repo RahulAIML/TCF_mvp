@@ -48,7 +48,7 @@ READING_LEVEL_RANGES: Dict[str, Tuple[int, int]] = {
 }
 
 MAX_ATTEMPTS = 5  # quality checks (blind guess, stems) reject more drafts
-READING_TIME_BUDGET = float(os.getenv("READING_TIME_BUDGET", "40"))  # seconds before a style-only miss is served
+READING_TIME_BUDGET = float(os.getenv("READING_TIME_BUDGET", "18"))  # seconds before a style-only miss is served
 STEMS = answer_quality.StemHistory(window=30)
 QUIZ_MAX_FLAGGED = 2  # a 10-question quiz is redone if more items than this are guessable or lopsided
 
@@ -500,7 +500,7 @@ _READING_POOL = content_bank.DurablePool(
     load=lambda payload: TcfExamQuestion.model_validate(payload),
     # C1/C2 take about 40 s to write and check. A small stock, replaced one-for-one after each serve, makes the next
     # question instant without any boot-time or idle generation.
-    lazy_targets={"C1": int(os.getenv("READING_POOL_C1", "2")), "C2": int(os.getenv("READING_POOL_C2", "2"))},
+    lazy_targets={"C1": int(os.getenv("READING_POOL_C1", "4")), "C2": int(os.getenv("READING_POOL_C2", "4"))},
 )
 
 

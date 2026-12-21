@@ -174,7 +174,7 @@ BANNED_WORDS = (
     "rupture de ban", "rhodanien", "colloque singulier",
 )
 
-POOL_TARGET = int(os.getenv("LISTENING_POOL_TARGET", "3"))
+POOL_TARGET = int(os.getenv("LISTENING_POOL_TARGET", "4"))
 MAX_ATTEMPTS = 4
 
 # ── Speaker labels ──────────────────────────────────────────────────────────────
@@ -1149,7 +1149,7 @@ def _deliver(item: ListeningQuestionResponse, defer_audio: bool) -> ListeningQue
 
 
 # A learner never waits longer than this for a question: past it, a pooled or bank question is served.
-QUESTION_DEADLINE_SECONDS = float(os.getenv("LISTENING_QUESTION_DEADLINE_SECONDS", "35"))
+QUESTION_DEADLINE_SECONDS = float(os.getenv("LISTENING_QUESTION_DEADLINE_SECONDS", "25"))
 
 
 def _generate_fresh(level: str, question_number: int, defer_audio: bool, learner: str,
