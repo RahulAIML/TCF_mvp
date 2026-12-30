@@ -19,7 +19,16 @@ const serif = Source_Serif_4({
 
 export const metadata: Metadata = {
   title: "TCF Canada Preparation",
-  description: "TCF Canada practice platform with reading, listening, writing, and speaking modules."
+  description: "TCF Canada practice platform with reading, listening, writing, and speaking modules.",
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/favicon-32.png", type: "image/png", sizes: "32x32" },
+      { url: "/favicon-192.png", type: "image/png", sizes: "192x192" },
+      { url: "/favicon-512.png", type: "image/png", sizes: "512x512" },
+    ],
+    apple: "/apple-touch-icon.png",
+  },
 };
 
 export default function RootLayout({
